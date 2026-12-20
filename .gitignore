@@ -1,3 +1,4 @@
 /target
 *.spt/
 *.tmp
+.sourceharness/

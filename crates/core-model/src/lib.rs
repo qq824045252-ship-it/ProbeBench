@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod config;
+pub mod symbols;
+
 pub const OBSERVE_MAX_BYTES: usize = 1536;
 
 /// Frozen ErrorCode enum across Daemon, MCP, CLI, and GPUI.
@@ -232,19 +235,19 @@ impl ObserveSummary {
     /// Enforce the 1.5 KB budget with fixed truncation priority:
     /// errors/anomalies > notes/annotations > folded logs.
     pub fn enforce_budget(&mut self, max_bytes: usize) {
-        let size = || serde_json::to_vec(self).map(|v| v.len()).unwrap_or(usize::MAX);
-        if size() <= max_bytes {
+        let size = |this: &Self| serde_json::to_vec(this).map(|v| v.len()).unwrap_or(usize::MAX);
+        if size(self) <= max_bytes {
             return;
         }
         self.truncated = true;
 
         // Pass 1: drop folded logs from the tail across devices in round-robin.
-        while size() > max_bytes {
+        while size(self) > max_bytes {
             let mut dropped = false;
-            for dev in &mut self.devices {
-                if dev.logs.pop().is_some() {
+            for i in 0..self.devices.len() {
+                if self.devices[i].logs.pop().is_some() {
                     dropped = true;
-                    if size() <= max_bytes {
+                    if size(self) <= max_bytes {
                         return;
                     }
                 }
@@ -255,20 +258,20 @@ impl ObserveSummary {
         }
 
         // Pass 2: drop manual notes if still over budget.
-        for dev in &mut self.devices {
-            if dev.note.take().is_some() && size() <= max_bytes {
+        for i in 0..self.devices.len() {
+            if self.devices[i].note.take().is_some() && size(self) <= max_bytes {
                 return;
             }
         }
 
         // Pass 3: keep at least one anomaly per device before trimming tail anomalies.
-        while size() > max_bytes {
+        while size(self) > max_bytes {
             let mut dropped = false;
-            for dev in &mut self.devices {
-                if dev.anomalies.len() > 1 {
-                    dev.anomalies.pop();
+            for i in 0..self.devices.len() {
+                if self.devices[i].anomalies.len() > 1 {
+                    self.devices[i].anomalies.pop();
                     dropped = true;
-                    if size() <= max_bytes {
+                    if size(self) <= max_bytes {
                         return;
                     }
                 }

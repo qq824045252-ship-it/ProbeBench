@@ -4,5 +4,12 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+probe-rs-backend = ["dep:probe-rs"]
+
 [dependencies]
 core-model.workspace = true
+serialport.workspace = true
+nix.workspace = true
+probe-rs = { version = "0.32", optional = true, default-features = false, features = ["builtin-targets", "builtin-formats", "cmsisdap_v1"] }

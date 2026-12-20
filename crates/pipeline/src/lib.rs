@@ -1,6 +1,13 @@
 use core_model::{AdminIntent, BenchError, ErrorCode};
 use std::collections::HashSet;
 
+pub mod backpressure;
+pub mod decode;
+pub mod ring;
+pub mod sampling;
+pub mod state;
+pub mod write_queue;
+
 pub const JUSTFLOAT_TAIL: [u8; 4] = [0x00, 0x00, 0x80, 0x7f];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +47,13 @@ impl AuthGuard {
                 ErrorCode::PausedByHuman,
                 format!("device `{device_id}` was paused by human"),
                 "Do not reconnect or retry; ask the user to resume the port in GPUI.",
+            ));
+        }
+        if intent == AdminIntent::ReleasedToExternal {
+            return Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("device `{device_id}` is released to an external tool"),
+                "Do not retry while released; call `bench_act(reattach)` after the external IDE finishes.",
             ));
         }
         if self.grants.contains(&(device_id.to_string(), required))

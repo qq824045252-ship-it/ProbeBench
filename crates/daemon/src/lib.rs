@@ -1,6 +1,14 @@
 use core_model::{BenchError, ErrorCode};
 use std::path::{Path, PathBuf};
 
+pub mod config;
+pub mod core;
+pub mod doctor;
+pub mod engine;
+pub mod ipc;
+pub mod mcp;
+pub mod rpc;
+
 /// Pluggable external CLI backend for logic analyzer capture & decoding (zero C FFI).
 pub trait LogicCaptureBackend {
     fn backend_name(&self) -> &'static str;

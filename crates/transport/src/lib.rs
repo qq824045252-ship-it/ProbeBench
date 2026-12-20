@@ -1,5 +1,13 @@
 use core_model::{BenchError, EndpointId};
 
+pub mod discovery;
+pub mod microlink;
+pub mod probe;
+pub mod pty;
+#[cfg(feature = "probe-rs-backend")]
+pub mod probe_rs_backend;
+pub mod serial;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortKind {
     Uart,

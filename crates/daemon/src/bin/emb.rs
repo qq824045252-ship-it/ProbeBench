@@ -1,0 +1,476 @@
+use core_model::{BenchError, ErrorCode};
+use daemon::core::DaemonCore;
+use daemon::doctor::{render_human, run_doctor};
+use daemon::ipc::{default_socket_path, send_request};
+use daemon::resolve_workspace_path;
+use daemon::rpc::{ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+type CliResult = Result<ExitCode, (u8, BenchError)>;
+
+fn usage_error(detail: &str) -> (u8, BenchError) {
+    (
+        2,
+        BenchError::new(
+            ErrorCode::ProbeBusy,
+            detail,
+            "Run `emb --help` for usage.",
+        ),
+    )
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err((code, err)) => {
+            println!("{}", serde_json::to_string(&err).unwrap_or_default());
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    }
+}
+
+fn next_value(args: &[String], i: &mut usize, inline: Option<&str>) -> Result<String, (u8, BenchError)> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    if *i + 1 < args.len() {
+        *i += 1;
+        Ok(args[*i].clone())
+    } else {
+        Err(usage_error(&format!("missing value for `{}`", args[*i])))
+    }
+}
+
+fn resolve_cli_workspace(
+    explicit: Option<String>,
+    require: bool,
+) -> Result<Option<PathBuf>, (u8, BenchError)> {
+    if let Some(p) = explicit {
+        let mut path = PathBuf::from(&p);
+        if path.is_dir() {
+            path = path.join("workspace.toml");
+        }
+        if !path.is_file() {
+            return Err((
+                2,
+                BenchError::new(
+                    ErrorCode::WorkspaceNotFound,
+                    format!("workspace.toml not found at {}", path.display()),
+                    "Pass `--workspace <path>` pointing at a directory containing workspace.toml, or run `emb ctl scan`.",
+                ),
+            ));
+        }
+        return Ok(Some(std::fs::canonicalize(&path).unwrap_or(path)));
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match resolve_workspace_path(&cwd) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => {
+            if require {
+                Err((2, e))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn dispatch(socket: &Path, envelope: RpcEnvelope) -> CliResult {
+    match send_request(socket, &envelope) {
+        Ok(resp) if resp.ok => {
+            let result = resp.result.unwrap_or(Value::Null);
+            println!("{}", serde_json::to_string(&result).unwrap_or_default());
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(resp) => {
+            let err = resp.error.unwrap_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    "daemon returned an error without detail",
+                    "Retry or inspect `embd` logs.",
+                )
+            });
+            println!("{}", serde_json::to_string(&err).unwrap_or_default());
+            Ok(ExitCode::from(1))
+        }
+        Err(e) => {
+            println!("{}", serde_json::to_string(&e).unwrap_or_default());
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn run() -> CliResult {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        print_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    match cmd {
+        "--help" | "-h" | "help" => {
+            print_help();
+            Ok(ExitCode::SUCCESS)
+        }
+        "--version" | "version" => {
+            println!("emb 0.1.0 (EmbeddedBench Stage 1)");
+            Ok(ExitCode::SUCCESS)
+        }
+        "observe" => cmd_observe(rest),
+        "act" => cmd_act(rest),
+        "ctl" => cmd_ctl(rest),
+        "doctor" => cmd_doctor(rest),
+        "mcp" => cmd_mcp(rest),
+        "spectrum" | "sql" => {
+            let stage = if cmd == "spectrum" { 3 } else { 2 };
+            let err = BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("`emb {cmd}` is delivered in Stage {stage}"),
+                "Use `emb observe` / `emb act` / `emb ctl` for Stage 1.",
+            );
+            println!("{}", serde_json::to_string(&err).unwrap_or_default());
+            Ok(ExitCode::from(1))
+        }
+        other => Err(usage_error(&format!("unknown subcommand `{other}`"))),
+    }
+}
+
+fn cmd_observe(args: &[String]) -> CliResult {
+    let mut focus = None;
+    let mut window_sec = None;
+    let mut workspace = None;
+    let mut socket = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--focus" => focus = Some(next_value(args, &mut i, inline)?),
+            "--window-sec" => {
+                let v = next_value(args, &mut i, inline)?;
+                window_sec = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| usage_error("--window-sec must be a number"))?,
+                );
+            }
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
+            other => return Err(usage_error(&format!("unknown observe flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let ws = resolve_cli_workspace(workspace, true)?.expect("required workspace");
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let params = serde_json::to_value(ObserveParams {
+        focus,
+        window_sec,
+        workspace: None,
+    })
+    .unwrap();
+    dispatch(
+        &socket,
+        RpcEnvelope::new("observe", Some(ws.to_string_lossy().into_owned()), params),
+    )
+}
+
+fn cmd_act(args: &[String]) -> CliResult {
+    let mut device_id = None;
+    let mut action = None;
+    let mut port_id = None;
+    let mut payload = None;
+    let mut elf_path = None;
+    let mut ref_annotation_id = None;
+    let mut with_logic = false;
+    let mut grants = Vec::new();
+    let mut workspace = None;
+    let mut socket = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--device-id" => device_id = Some(next_value(args, &mut i, inline)?),
+            "--action" => action = Some(next_value(args, &mut i, inline)?),
+            "--port-id" => port_id = Some(next_value(args, &mut i, inline)?),
+            "--payload" => payload = Some(next_value(args, &mut i, inline)?),
+            "--elf-path" => elf_path = Some(next_value(args, &mut i, inline)?),
+            "--ref-annotation-id" => ref_annotation_id = Some(next_value(args, &mut i, inline)?),
+            "--with-logic" => with_logic = true,
+            "--grant-tx" => {
+                let v = next_value(args, &mut i, inline)?;
+                grants.push(GrantSpec {
+                    kind: "tx".into(),
+                    device_id: v,
+                });
+            }
+            "--grant-flash" => {
+                let v = next_value(args, &mut i, inline)?;
+                grants.push(GrantSpec {
+                    kind: "flash".into(),
+                    device_id: v,
+                });
+            }
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
+            other => return Err(usage_error(&format!("unknown act flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let device_id = device_id.ok_or_else(|| usage_error("act requires --device-id <id>"))?;
+    let action = action.ok_or_else(|| {
+        usage_error("act requires --action <tx|repl_exec|flash|reset|release_probe|reattach>")
+    })?;
+    let ws = resolve_cli_workspace(workspace, true)?.expect("required workspace");
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let params = ActParams {
+        device_id,
+        port_id,
+        action,
+        payload,
+        elf_path,
+        ref_annotation_id,
+        with_logic,
+        grants,
+        workspace: None,
+    };
+    dispatch(
+        &socket,
+        RpcEnvelope::new(
+            "act",
+            Some(ws.to_string_lossy().into_owned()),
+            serde_json::to_value(params).unwrap(),
+        ),
+    )
+}
+
+fn cmd_ctl(args: &[String]) -> CliResult {
+    if args.is_empty() {
+        return Err(usage_error(
+            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd",
+        ));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    let mut workspace = None;
+    let mut socket = None;
+    let mut device_id = None;
+    let mut file = None;
+    let mut toml_str = None;
+    let mut note = None;
+    let mut label = None;
+    let mut start_ts = None;
+    let mut end_ts = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let (key, inline) = split_flag(&rest[i]);
+        match key {
+            "--workspace" => workspace = Some(next_value(rest, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(rest, &mut i, inline)?),
+            "--device-id" => device_id = Some(next_value(rest, &mut i, inline)?),
+            "--file" => file = Some(next_value(rest, &mut i, inline)?),
+            "--toml" => toml_str = Some(next_value(rest, &mut i, inline)?),
+            "--note" => note = Some(next_value(rest, &mut i, inline)?),
+            "--label" => label = Some(next_value(rest, &mut i, inline)?),
+            "--start-ts" => {
+                start_ts = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--start-ts must be integer ns"))?,
+                )
+            }
+            "--end-ts" => {
+                end_ts = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--end-ts must be integer ns"))?,
+                )
+            }
+            other => return Err(usage_error(&format!("unknown ctl flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let (action, params, ws_required) = match sub {
+        "scan" => ("scan", json!({}), false),
+        "apply-config" => {
+            let content = if let Some(t) = toml_str {
+                t
+            } else if let Some(f) = file {
+                std::fs::read_to_string(&f)
+                    .map_err(|e| usage_error(&format!("cannot read {}: {e}", f)))?
+            } else {
+                return Err(usage_error(
+                    "apply-config requires --file <workspace.toml> or --toml <string>",
+                ));
+            };
+            ("apply_config", json!({"config_toml": content}), true)
+        }
+        "update-note" => {
+            if device_id.is_none() {
+                return Err(usage_error("update-note requires --device-id <id>"));
+            }
+            let n = note.ok_or_else(|| usage_error("update-note requires --note <text>"))?;
+            ("update_note", json!({"note": n}), true)
+        }
+        "add-annotation" => {
+            let l = label.ok_or_else(|| usage_error("add-annotation requires --label <text>"))?;
+            let s = start_ts.ok_or_else(|| usage_error("add-annotation requires --start-ts <ns>"))?;
+            let e = end_ts.ok_or_else(|| usage_error("add-annotation requires --end-ts <ns>"))?;
+            (
+                "add_annotation",
+                json!({"label": l, "start_ts_ns": s, "end_ts_ns": e}),
+                true,
+            )
+        }
+        "import-vcd" => {
+            let f = file.ok_or_else(|| usage_error("import-vcd requires --file <path.vcd>"))?;
+            ("import_vcd", json!({"path": f}), true)
+        }
+        other => return Err(usage_error(&format!("unknown ctl action `{other}`"))),
+    };
+    let ws = if ws_required {
+        Some(resolve_cli_workspace(workspace, true)?.expect("required workspace"))
+    } else {
+        resolve_cli_workspace(workspace, false)?
+    };
+    let envelope_ws = ws.map(|p| p.to_string_lossy().into_owned());
+    let cp = ControlParams {
+        action: action.to_string(),
+        device_id,
+        params,
+        workspace: None,
+    };
+    let envelope = RpcEnvelope::new("control", envelope_ws, serde_json::to_value(cp).unwrap());
+    if sub == "scan" {
+        // `emb ctl scan` is the cold-start discovery command: if no daemon is
+        // running yet, enumerate USB serial devices locally instead of failing.
+        return match send_request(&socket, &envelope) {
+            Ok(resp) if resp.ok => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&resp.result.unwrap_or(Value::Null)).unwrap_or_default()
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Ok(resp) => {
+                let err = resp.error.unwrap_or_else(|| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        "daemon returned an error without detail",
+                        "Retry or inspect `embd` logs.",
+                    )
+                });
+                println!("{}", serde_json::to_string(&err).unwrap_or_default());
+                Ok(ExitCode::from(1))
+            }
+            Err(_) => {
+                let scan = daemon::engine::scan_devices_json(
+                    &transport::discovery::DiscoveryRoots::system(),
+                );
+                println!("{}", serde_json::to_string(&scan).unwrap_or_default());
+                Ok(ExitCode::SUCCESS)
+            }
+        };
+    }
+    dispatch(&socket, envelope)
+}
+
+fn cmd_doctor(args: &[String]) -> CliResult {
+    let mut workspace = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--json" => json_out = true,
+            other => return Err(usage_error(&format!("unknown doctor flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let ws_path = workspace.map(|p| {
+        let mut path = PathBuf::from(p);
+        if path.is_dir() {
+            path = path.join("workspace.toml");
+        }
+        path
+    });
+    let report = run_doctor(ws_path.as_deref());
+    if json_out {
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        print!("{}", render_human(&report));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mcp(args: &[String]) -> CliResult {
+    let mut workspace = None;
+    let mut grants = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--grant-tx" => {
+                let v = next_value(args, &mut i, inline)?;
+                grants.push(GrantSpec {
+                    kind: "tx".into(),
+                    device_id: v,
+                });
+            }
+            "--grant-flash" => {
+                let v = next_value(args, &mut i, inline)?;
+                grants.push(GrantSpec {
+                    kind: "flash".into(),
+                    device_id: v,
+                });
+            }
+            other => return Err(usage_error(&format!("unknown mcp flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let ws = resolve_cli_workspace(workspace, false)?;
+    let core = DaemonCore::new();
+    if let Some(p) = &ws {
+        let _ = core.resolve_workspace(Some(p.to_string_lossy().as_ref()));
+    }
+    daemon::mcp::serve_stdio_process(core, ws, grants).map_err(|e| {
+        (
+            1,
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("MCP stdio error: {e}"),
+                "Retry.",
+            ),
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_help() {
+    println!(
+        "EmbeddedBench `emb` CLI (Stage 1)\n\
+         \n\
+         Usage:\n\
+         \x20 emb observe [--focus <device|annotation>] [--window-sec N] [--workspace PATH]\n\
+         \x20 emb act --device-id <dev> --action <tx|repl_exec|flash|reset|release_probe|reattach>\n\
+         \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\
+         \x20         [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\
+         \x20 emb ctl scan | apply-config --file FILE | update-note --device-id D --note TEXT |\n\
+         \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D] | import-vcd --file F\n\
+         \x20 emb doctor [--json] [--workspace PATH]\n\
+         \x20 emb mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
+         \n\
+         Workspace resolution walks upward from cwd for workspace.toml and never falls back.\n\
+         IPC uses a local Unix socket ($EMB_SOCKET overrides). Start `embd` first."
+    );
+}

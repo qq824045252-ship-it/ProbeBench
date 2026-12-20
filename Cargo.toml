@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-model",
+    "crates/transport",
+    "crates/pipeline",
+    "crates/dsp",
+    "crates/storage",
+    "crates/daemon",
+    "crates/gpui-app",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+core-model = { path = "crates/core-model" }
+transport = { path = "crates/transport" }
+pipeline = { path = "crates/pipeline" }
+dsp = { path = "crates/dsp" }
+storage = { path = "crates/storage" }
+daemon = { path = "crates/daemon" }

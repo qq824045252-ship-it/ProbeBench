@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bench_act",
+  "description": "LiveWrite hardware mutation primitive with tiered session grants and before/after summary.",
+  "type": "object",
+  "x-permission": "LiveWrite",
+  "required": ["device_id", "action"],
+  "properties": {
+    "device_id": { "type": "string" },
+    "port_id": { "type": "string" },
+    "action": {
+      "type": "string",
+      "enum": ["tx", "repl_exec", "flash", "reset", "release_probe", "reattach"]
+    },
+    "payload": { "type": "string" },
+    "elf_path": { "type": "string" },
+    "ref_annotation_id": { "type": "string" },
+    "with_logic": { "type": "boolean", "default": false, "description": "Stage 5: trigger LogicCaptureBackend in parallel." },
+    "workspace": { "type": "string" }
+  },
+  "additionalProperties": false
+}

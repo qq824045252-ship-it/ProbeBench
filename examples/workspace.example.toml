@@ -1,0 +1,61 @@
+[recording]
+mode = "ring"
+ram_ring_minutes = 5
+ring_max_minutes = 30
+ring_max_gb = 4.0
+disk_free_floor_gb = 5.0
+
+[[device]]
+id = "stm32_l431"
+alias = "STM32L431 主控板"
+role = "主控"
+note = "DAPLink/MicroLink 接 SWD+UART；低功耗调试需开启 HAL_DBGMCU_EnableDBGStopMode()。"
+bind = { usb_serial = "0700000148291a" }
+chip = "STM32L431RCTx"
+elf_path = "./build/stm32_l431.elf"
+
+[[device.ports]]
+port_id = "uart"
+interface_num = "if00"
+kind = "uart"
+baud = 115200
+framing = { mode = "idle_timeout", idle_ms = 20 }
+dtr_init = "low"
+rts_init = "low"
+parser = "raw_text"
+
+[[device.ports]]
+port_id = "rtt"
+interface_num = "if02"
+kind = "microlink_repl"
+auto_init_mode = "vofa_watch"
+parser = "vofa_justfloat"
+nominal_hz = 10000.0
+watch_symbols = [
+  { name = "g_adc_raw", type = "f32" },
+  { name = "g_curr_q",  type = "f32" },
+]
+
+[[device]]
+id = "esp32_s31"
+alias = "ESP32-S31 协处理器"
+role = "无线/网关"
+note = "内置 USB-Serial/JTAG，单根 Type-C 直连；不走 ARM SWD RTTView。"
+bind = { by_path = "pci-0000:00:14.0-usb-0:2:1.0" }
+chip = "esp32s31"
+
+[[device.ports]]
+port_id = "usb_jtag_cdc"
+interface_num = "if00"
+kind = "uart"
+baud = 921600
+framing = { mode = "line" }
+dtr_init = "low"
+rts_init = "low"
+parser = "vofa_firewater"
+
+[logic_capture]
+backend = "sigrok-cli"
+driver = "fx2lafw"
+sample_rate_hz = 16000000
+channels = "D0=CS,D1=SCLK,D2=MOSI,D3=MISO,D4=DRDY"

@@ -1,0 +1,339 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const OBSERVE_MAX_BYTES: usize = 1536;
+
+/// Frozen ErrorCode enum across Daemon, MCP, CLI, and GPUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    LockedByHuman,
+    PausedByHuman,
+    GrantRequired,
+    GrantExpired,
+    ProbeBusy,
+    BackpressureDropped,
+    SymbolSizeMismatch,
+    DigitalBankOverflow,
+    WorkspaceNotFound,
+}
+
+/// Structured error response with machine-branchable recovery guidance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("{code:?}: {detail}")]
+pub struct BenchError {
+    pub code: ErrorCode,
+    pub detail: String,
+    pub recovery_hint: String,
+}
+
+impl BenchError {
+    pub fn new(code: ErrorCode, detail: impl Into<String>, recovery_hint: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+            recovery_hint: recovery_hint.into(),
+        }
+    }
+}
+
+/// Logical device/port endpoint identifier, e.g. `main_mcu.uart`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EndpointId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Tx,
+    Rx,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UniformBlock {
+    pub endpoint_id: EndpointId,
+    pub channel_id: String,
+    pub start_ts_ns: i64,
+    pub nominal_hz: f64,
+    pub samples: Vec<f32>,
+    pub gap_before: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplePoint {
+    pub endpoint_id: EndpointId,
+    pub channel_id: String,
+    pub ts_ns: i64,
+    pub value: f64,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawEvent {
+    pub endpoint_id: EndpointId,
+    pub ts_ns: i64,
+    pub dir: Direction,
+    pub payload: Vec<u8>,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigitalEdge {
+    pub endpoint_id: EndpointId,
+    pub bank_id: u8,
+    pub ts_ns: i64,
+    pub mask: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityWarning {
+    pub reason_code: String,
+    pub suggested_action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplingQuality {
+    pub is_uniform: bool,
+    pub nominal_hz: Option<f64>,
+    pub effective_hz: f64,
+    pub jitter_p95_us: f64,
+    pub dropped_gaps: u32,
+    pub max_allowed_gaps: u32,
+    pub resampled: bool,
+    pub warnings: Vec<QualityWarning>,
+}
+
+/// Physical port runtime state (`actual_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActualState {
+    Connected,
+    SuspendedByFlash,
+    Offline,
+    Error,
+}
+
+/// Human intent (`admin_intent`), strictly taking precedence over AI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminIntent {
+    Auto,
+    PausedByHuman,
+    ReleasedToExternal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortStateView {
+    pub endpoint_id: EndpointId,
+    pub actual_state: ActualState,
+    pub admin_intent: AdminIntent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub state_rev: u64,
+    pub workspace_path: String,
+    pub human_lock: bool,
+    pub ports: Vec<PortStateView>,
+}
+
+/// Device alignment parameters persisted in `meta.sqlite`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimeAlignment {
+    pub anchor_ns: i64,
+    pub time_offset_ns: i64,
+    pub time_scale: f64,
+}
+
+impl TimeAlignment {
+    /// Anchor-centered alignment formula matching `v_digital_aligned`:
+    /// `anchor_ns + ROUND((ts_ns - anchor_ns) * time_scale) + time_offset_ns`
+    pub fn align(&self, ts_ns: i64) -> i64 {
+        let delta = (ts_ns - self.anchor_ns) as f64;
+        self.anchor_ns + (delta * self.time_scale).round() as i64 + self.time_offset_ns
+    }
+}
+
+/// Explicit variable type declaration for `watch_symbols` (validated against ELF symbol size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SymbolType {
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    F64,
+}
+
+impl SymbolType {
+    pub fn byte_size(self) -> usize {
+        match self {
+            SymbolType::U8 | SymbolType::I8 => 1,
+            SymbolType::U16 | SymbolType::I16 => 2,
+            SymbolType::U32 | SymbolType::I32 | SymbolType::F32 => 4,
+            SymbolType::F64 => 8,
+        }
+    }
+}
+
+pub fn validate_symbol_size(name: &str, declared: SymbolType, elf_size: usize) -> Result<(), BenchError> {
+    if declared.byte_size() != elf_size {
+        return Err(BenchError::new(
+            ErrorCode::SymbolSizeMismatch,
+            format!("symbol `{name}` declared {} bytes ({declared:?}) but ELF reports {elf_size} bytes", declared.byte_size()),
+            "Update `watch_symbols` type in workspace.toml to match the firmware definition.",
+        ));
+    }
+    Ok(())
+}
+
+/// Stage 3 optional field in `ObserveSummary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralHint {
+    pub endpoint_id: EndpointId,
+    pub channel_id: String,
+    pub peak_hz: f64,
+    pub note: String,
+}
+
+/// Stage 5 optional field in `ObserveSummary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigitalEdgeSummary {
+    pub endpoint_id: EndpointId,
+    pub signal_name: String,
+    pub transitions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub device_id: String,
+    pub alias: String,
+    pub note: Option<String>,
+    pub anomalies: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+/// Frozen `bench_observe` top-level response contract (< 1.5 KB target).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserveSummary {
+    pub state_rev: u64,
+    pub focus_window: String,
+    pub devices: Vec<DeviceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectral_hints: Option<Vec<SpectralHint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digital_edges: Option<Vec<DigitalEdgeSummary>>,
+    pub truncated: bool,
+}
+
+impl ObserveSummary {
+    /// Enforce the 1.5 KB budget with fixed truncation priority:
+    /// errors/anomalies > notes/annotations > folded logs.
+    pub fn enforce_budget(&mut self, max_bytes: usize) {
+        let size = || serde_json::to_vec(self).map(|v| v.len()).unwrap_or(usize::MAX);
+        if size() <= max_bytes {
+            return;
+        }
+        self.truncated = true;
+
+        // Pass 1: drop folded logs from the tail across devices in round-robin.
+        while size() > max_bytes {
+            let mut dropped = false;
+            for dev in &mut self.devices {
+                if dev.logs.pop().is_some() {
+                    dropped = true;
+                    if size() <= max_bytes {
+                        return;
+                    }
+                }
+            }
+            if !dropped {
+                break;
+            }
+        }
+
+        // Pass 2: drop manual notes if still over budget.
+        for dev in &mut self.devices {
+            if dev.note.take().is_some() && size() <= max_bytes {
+                return;
+            }
+        }
+
+        // Pass 3: keep at least one anomaly per device before trimming tail anomalies.
+        while size() > max_bytes {
+            let mut dropped = false;
+            for dev in &mut self.devices {
+                if dev.anomalies.len() > 1 {
+                    dev.anomalies.pop();
+                    dropped = true;
+                    if size() <= max_bytes {
+                        return;
+                    }
+                }
+            }
+            if !dropped {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_precision_over_1e13_ns_span() {
+        let align = TimeAlignment {
+            anchor_ns: 1_000_000_000,
+            time_offset_ns: 250,
+            time_scale: 1.0 + 5e-6, // +5 ppm oscillator drift
+        };
+        let ts_ns = 1_000_000_000 + 10_000_000_000_000; // +1e13 ns (~2.7 hours)
+        let aligned = align.align(ts_ns);
+        // Expected delta: 1e13 * 5e-6 = 50_000_000 ns
+        let expected = 1_000_000_000 + 10_000_000_000_000 + 50_000_000 + 250;
+        assert!((aligned - expected).abs() < 2);
+    }
+
+    #[test]
+    fn observe_budget_drops_logs_before_anomalies() {
+        let mut s = ObserveSummary {
+            state_rev: 1,
+            focus_window: "last 10s".into(),
+            devices: vec![
+                DeviceSummary {
+                    device_id: "d1".into(),
+                    alias: "MCU1".into(),
+                    note: Some("note".repeat(40)),
+                    anomalies: vec!["ERR: SPI timeout".into()],
+                    logs: (0..40).map(|i| format!("heartbeat line {i} padding padding")).collect(),
+                },
+                DeviceSummary {
+                    device_id: "d2".into(),
+                    alias: "MCU2".into(),
+                    note: None,
+                    anomalies: vec!["SPIKE: +2.4V".into()],
+                    logs: (0..40).map(|i| format!("status ok {i} padding padding")).collect(),
+                },
+            ],
+            spectral_hints: None,
+            digital_edges: None,
+            truncated: false,
+        };
+        s.enforce_budget(OBSERVE_MAX_BYTES);
+        assert!(s.truncated);
+        assert!(serde_json::to_vec(&s).unwrap().len() <= OBSERVE_MAX_BYTES);
+        assert_eq!(s.devices[0].anomalies[0], "ERR: SPI timeout");
+        assert_eq!(s.devices[1].anomalies[0], "SPIKE: +2.4V");
+    }
+
+    #[test]
+    fn symbol_size_validation() {
+        assert!(validate_symbol_size("g_adc", SymbolType::F32, 4).is_ok());
+        let err = validate_symbol_size("g_adc", SymbolType::F32, 2).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SymbolSizeMismatch);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "daemon"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+core-model.workspace = true
+transport.workspace = true
+pipeline.workspace = true
+dsp.workspace = true
+storage.workspace = true

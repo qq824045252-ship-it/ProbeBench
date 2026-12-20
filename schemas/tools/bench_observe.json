@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bench_observe",
+  "description": "ReadOnly zero-arg wide-angle snapshot (< 1.5 KB). spectral_hints mounts in Stage 3; digital_edges mounts in Stage 5.",
+  "type": "object",
+  "x-permission": "ReadOnly",
+  "properties": {
+    "focus": { "type": "string", "description": "Optional explicit device_id or annotation_id." },
+    "window_sec": { "type": "number", "default": 10.0, "minimum": 0.1, "maximum": 300.0 },
+    "workspace": { "type": "string", "description": "Optional explicit workspace.toml path." }
+  },
+  "additionalProperties": false
+}

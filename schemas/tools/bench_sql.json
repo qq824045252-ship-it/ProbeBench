@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bench_sql",
+  "description": "ReadOnly Stage 2 DuckDB query after hot_tail flush. Includes action_log and v_digital_aligned (Stage 5).",
+  "type": "object",
+  "x-permission": "ReadOnly",
+  "required": ["sql"],
+  "properties": {
+    "sql": { "type": "string" },
+    "limit": { "type": "integer", "default": 200, "minimum": 1, "maximum": 2000 },
+    "workspace": { "type": "string" }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bench_control",
+  "description": "LocalMeta hardware discovery and session metadata management (never writes to MCU).",
+  "type": "object",
+  "x-permission": "LocalMeta",
+  "required": ["action"],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": ["scan", "apply_config", "import_vcd", "update_note", "add_annotation"]
+    },
+    "device_id": { "type": "string" },
+    "params": { "type": "object" },
+    "workspace": { "type": "string" }
+  },
+  "additionalProperties": false
+}

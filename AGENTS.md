@@ -1,0 +1,8 @@
+# EmbeddedBench Agent Instructions
+
+Before modifying firmware or guessing hardware state:
+1. Run `emb observe` (or call `bench_observe` with zero arguments) first to inspect active devices, notes, anomalies, and recent folded logs.
+2. When running `emb act`, always specify explicit session grants (`--grant-tx=<dev>` or `--grant-flash=<dev>`). Never loop/retry on `PAUSED_BY_HUMAN` or `LOCKED_BY_HUMAN`.
+3. Never assume `JustFloat` or `microlink_repl` streams are uniformly sampled; inspect `sampling_quality.warnings` before citing spectral peaks.
+4. For multi-turn hypotheses, inspect `action_log` via `emb sql` before repeating an experiment.
+5. If `emb` returns `WORKSPACE_NOT_FOUND`, ask for or pass `--workspace <path>`; never assume a previous project.

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bench_spectrum",
+  "description": "ReadOnly Stage 3 spectral diagnostics with mandatory SamplingQuality.",
+  "type": "object",
+  "x-permission": "ReadOnly",
+  "required": ["endpoint_id", "channel_id"],
+  "properties": {
+    "endpoint_id": { "type": "string" },
+    "channel_id": { "type": "string" },
+    "window_sec": { "type": "number", "default": 2.0 },
+    "top_n": { "type": "integer", "default": 5, "minimum": 1, "maximum": 20 },
+    "workspace": { "type": "string" }
+  },
+  "additionalProperties": false
+}

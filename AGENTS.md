@@ -6,3 +6,4 @@ Before modifying firmware or guessing hardware state:
 3. Never assume `JustFloat` or `microlink_repl` streams are uniformly sampled; inspect `sampling_quality.warnings` before citing spectral peaks.
 4. For multi-turn hypotheses, inspect `action_log` via `emb sql` before repeating an experiment.
 5. If `emb` returns `WORKSPACE_NOT_FOUND`, ask for or pass `--workspace <path>`; never assume a previous project.
+6. `emb` walks upward from cwd for the nearest `workspace.toml` and never silently falls back to a previously active project. Run `emb doctor` if ports or probes are missing.

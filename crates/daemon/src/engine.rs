@@ -1,0 +1,1754 @@
+//! Stage 1 headless workspace runtime: concurrent port workers, probe/ELF
+//! transaction handling, RAM ring, session authorization and the observe/act/
+//! control primitives.
+
+use crate::config::{
+    load_workspace_file, normalize_workspace_path, parse_workspace_toml, resolve_relative,
+    save_workspace_file, workspace_not_found,
+};
+use crate::rpc::{ActParams, ActResult};
+use core_model::config::{DeviceConfig, PortConfig, WorkspaceConfig};
+use core_model::symbols::{
+    parse_elf_symbols, resolve_watch_symbols, ElfSymbolTable, ResolvedWatchSymbol,
+};
+use core_model::*;
+use pipeline::decode::{DecodedChunk, ParserKind, StreamDecoder};
+use pipeline::ring::{detect_anomalies, fold_logs, Annotation, LogEntry, RamRing};
+use pipeline::sampling::SamplingTracker;
+use pipeline::state::StateActor;
+use pipeline::write_queue::WriteQueue;
+use pipeline::{AuthGuard, GrantLevel};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use transport::discovery::{discover_devices, resolve_device_port_paths, DiscoveryRoots};
+use transport::microlink::{MicrolinkReplPreset, ReconnectPolicy};
+use transport::probe::{FlashOutcome, ProbeArbiter, ProbeBackend};
+use transport::serial::{SerialConfig, SerialTransport};
+use transport::Transport;
+
+#[derive(Debug)]
+pub struct SessionClock {
+    start: Instant,
+}
+
+impl SessionClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+
+    pub fn now_ns(&self) -> i64 {
+        self.start.elapsed().as_nanos() as i64
+    }
+}
+
+impl Default for SessionClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opens a serial device path for a configured port (replaceable in tests).
+pub trait TransportFactory: Send + Sync {
+    fn open(&self, path: &str, port: &PortConfig) -> Result<Box<dyn Transport + Send>, BenchError>;
+}
+
+pub struct SerialTransportFactory;
+
+impl TransportFactory for SerialTransportFactory {
+    fn open(&self, path: &str, port: &PortConfig) -> Result<Box<dyn Transport + Send>, BenchError> {
+        let baud = port.baud.unwrap_or(115200);
+        let dtr_low = port.dtr_init.as_deref() != Some("high");
+        let rts_low = port.rts_init.as_deref() != Some("high");
+        let mut t = SerialTransport::new(
+            path,
+            SerialConfig {
+                baud,
+                dtr_low,
+                rts_low,
+                read_timeout_ms: 15,
+            },
+        );
+        Transport::open(&mut t)?;
+        Ok(Box::new(t))
+    }
+}
+
+struct NullTransport;
+
+impl Transport for NullTransport {
+    fn open(&mut self) -> Result<(), BenchError> {
+        Ok(())
+    }
+
+    fn read_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, BenchError> {
+        Ok(0)
+    }
+
+    fn write_all(&mut self, _data: &[u8]) -> Result<(), BenchError> {
+        Err(BenchError::new(
+            ErrorCode::ProbeBusy,
+            "port is offline",
+            "Check the device connection or run `emb doctor`.",
+        ))
+    }
+
+    fn close(&mut self) {}
+}
+
+/// Default probe backend until a real probe-rs backend or test mock is registered.
+pub struct UnavailableProbeBackend {
+    pub reason: String,
+}
+
+impl UnavailableProbeBackend {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    fn err(&self) -> BenchError {
+        BenchError::new(
+            ErrorCode::ProbeBusy,
+            self.reason.clone(),
+            "Run on a host with a supported debug probe or register a probe backend.",
+        )
+    }
+}
+
+impl ProbeBackend for UnavailableProbeBackend {
+    fn backend_name(&self) -> &str {
+        "unavailable"
+    }
+
+    fn flash(&self, _elf_path: &Path) -> Result<FlashOutcome, BenchError> {
+        Err(self.err())
+    }
+
+    fn reset(&self) -> Result<(), BenchError> {
+        Err(self.err())
+    }
+
+    fn rtt_read(&self, _timeout: Duration) -> Result<Vec<u8>, BenchError> {
+        Err(self.err())
+    }
+
+    fn release(&self) -> Result<(), BenchError> {
+        Err(self.err())
+    }
+
+    fn reattach(&self) -> Result<(), BenchError> {
+        Err(self.err())
+    }
+}
+
+pub struct PortRuntime {
+    pub endpoint_id: String,
+    pub device_id: String,
+    pub port_id: String,
+    pub kind: String,
+    pub parser: ParserKind,
+    pub channels: Vec<String>,
+    pub nominal_hz: Option<f64>,
+    pub transport: Arc<Mutex<Box<dyn Transport + Send>>>,
+    pub writer: Arc<WriteQueue>,
+    pub decoder: Arc<Mutex<StreamDecoder>>,
+    pub sampler: Arc<Mutex<SamplingTracker>>,
+    pub microlink: Option<Arc<Mutex<MicrolinkReplPreset>>>,
+}
+
+struct WorkerHandle {
+    endpoint_id: String,
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRecord {
+    pub act_id: String,
+    pub ts_ns: i64,
+    pub device_id: String,
+    pub action: String,
+    pub params_json: String,
+    pub ref_annotation_id: Option<String>,
+    pub before_summary: String,
+    pub after_summary: String,
+    pub state_rev: u64,
+}
+
+struct PortWorker {
+    endpoint_id: String,
+    device_id: String,
+    channels: Vec<String>,
+    device_cfg: DeviceConfig,
+    port_cfg: PortConfig,
+    roots: DiscoveryRoots,
+    factory: Arc<dyn TransportFactory>,
+    transport: Arc<Mutex<Box<dyn Transport + Send>>>,
+    writer: Arc<WriteQueue>,
+    ring: Arc<Mutex<RamRing>>,
+    state: StateActor,
+    decoder: Arc<Mutex<StreamDecoder>>,
+    sampler: Arc<Mutex<SamplingTracker>>,
+    microlink: Option<Arc<Mutex<MicrolinkReplPreset>>>,
+    probe_arbiters: Arc<Mutex<HashMap<String, Arc<ProbeArbiter>>>>,
+    probe_backends: Arc<Mutex<HashMap<String, Arc<dyn ProbeBackend>>>>,
+    clock: Arc<SessionClock>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PortWorker {
+    fn resolve_worker_path(&self) -> Result<String, BenchError> {
+        if let Some(p) = &self.port_cfg.path {
+            return Ok(p.clone());
+        }
+        if let Some(p) = &self.device_cfg.bind.path {
+            if self.device_cfg.ports.len() == 1 {
+                return Ok(p.clone());
+            }
+        }
+        let resolved = resolve_device_port_paths(&self.roots, &self.device_cfg);
+        resolved
+            .into_iter()
+            .find(|(pid, _)| pid == &self.port_cfg.port_id)
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| {
+                Err(BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("port `{}` was not resolved", self.port_cfg.port_id),
+                    "Run `emb doctor` and verify the device bind in workspace.toml.",
+                ))
+            })
+    }
+
+    fn try_connect(&self) -> Result<(), BenchError> {
+        let path = self.resolve_worker_path()?;
+        let new_transport = self.factory.open(&path, &self.port_cfg)?;
+        let mut guard = self.transport.lock().map_err(|_| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                "transport lock poisoned",
+                "Restart the daemon.",
+            )
+        })?;
+        let mut old = std::mem::replace(&mut *guard, new_transport);
+        old.close();
+        Ok(())
+    }
+
+    fn disconnect(&self) {
+        if let Ok(mut guard) = self.transport.lock() {
+            let mut old = std::mem::replace(
+                &mut *guard,
+                Box::new(NullTransport) as Box<dyn Transport + Send>,
+            );
+            old.close();
+        }
+    }
+
+    fn send_commands(&self, cmds: Vec<String>, now_ns: i64) {
+        for cmd in cmds {
+            let mut payload = cmd.into_bytes();
+            payload.push(b'\n');
+            let _ = self.writer.enqueue_async(payload.clone());
+            if let Ok(mut ring) = self.ring.lock() {
+                ring.push_event(RawEvent {
+                    endpoint_id: EndpointId(self.endpoint_id.clone()),
+                    ts_ns: now_ns,
+                    dir: Direction::Tx,
+                    payload,
+                    flags: 0,
+                });
+            }
+        }
+    }
+
+    fn process_chunk(&self, chunk: DecodedChunk, now_ns: i64) {
+        if let Ok(mut s) = self.sampler.lock() {
+            if chunk.dirty_frames > 0 {
+                s.record_dirty_frames(chunk.dirty_frames);
+            }
+            if chunk.reset_dropped > 0 {
+                s.record_reset_dropped(chunk.reset_dropped);
+            }
+            for _ in &chunk.frames {
+                s.record_frame(now_ns);
+            }
+            if !chunk.named_values.is_empty() {
+                s.record_frame(now_ns);
+            }
+        }
+        let Ok(mut ring) = self.ring.lock() else {
+            return;
+        };
+        for frame in &chunk.frames {
+            ring.push_samples(&self.endpoint_id, &self.channels, frame, now_ns);
+        }
+        if !chunk.named_values.is_empty() {
+            for (k, v) in &chunk.named_values {
+                ring.push_sample(SamplePoint {
+                    endpoint_id: EndpointId(self.endpoint_id.clone()),
+                    channel_id: k.clone(),
+                    ts_ns: now_ns,
+                    value: *v,
+                    flags: 0,
+                });
+            }
+        }
+        for line in &chunk.lines {
+            ring.push_log(&self.endpoint_id, now_ns, line.clone());
+        }
+    }
+
+    fn run_serial(self) {
+        let mut connected = false;
+        let mut attempt = 0u32;
+        let mut buf = [0u8; 4096];
+        let policy = ReconnectPolicy::default();
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match self.state.admin_intent(&self.endpoint_id) {
+                Some(AdminIntent::PausedByHuman) | Some(AdminIntent::ReleasedToExternal) => {
+                    if connected {
+                        self.disconnect();
+                        connected = false;
+                    }
+                    if self.state.actual_state(&self.endpoint_id) != Some(ActualState::Offline) {
+                        self.state
+                            .set_actual_state(&self.endpoint_id, ActualState::Offline);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                _ => {}
+            }
+            if self.state.actual_state(&self.endpoint_id) == Some(ActualState::SuspendedByFlash) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if connected
+                && self.state.actual_state(&self.endpoint_id) != Some(ActualState::Connected)
+            {
+                // E.g. a fast release_probe/reattach flip where the worker never
+                // observed the intermediate ReleasedToExternal state.
+                self.state
+                    .set_actual_state(&self.endpoint_id, ActualState::Connected);
+            }
+            if !connected {
+                match self.try_connect() {
+                    Ok(()) => {
+                        connected = true;
+                        attempt = 0;
+                        if self.state.actual_state(&self.endpoint_id)
+                            != Some(ActualState::SuspendedByFlash)
+                        {
+                            self.state
+                                .set_actual_state(&self.endpoint_id, ActualState::Connected);
+                        }
+                    }
+                    Err(_) => {
+                        self.state
+                            .set_actual_state(&self.endpoint_id, ActualState::Offline);
+                        let delay = policy.delay(attempt);
+                        attempt = attempt.saturating_add(1);
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                }
+            }
+            let read_res = {
+                let mut guard = match self.transport.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        connected = false;
+                        continue;
+                    }
+                };
+                guard.read_chunk(&mut buf)
+            };
+            match read_res {
+                Ok(0) => {
+                    let now = self.clock.now_ns();
+                    let chunk = match self.decoder.lock() {
+                        Ok(mut d) => d.flush_idle(now),
+                        Err(_) => continue,
+                    };
+                    self.process_chunk(chunk, now);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(n) => {
+                    let now = self.clock.now_ns();
+                    let bytes = buf[..n].to_vec();
+                    if let Ok(mut ring) = self.ring.lock() {
+                        ring.push_event(RawEvent {
+                            endpoint_id: EndpointId(self.endpoint_id.clone()),
+                            ts_ns: now,
+                            dir: Direction::Rx,
+                            payload: bytes.clone(),
+                            flags: 0,
+                        });
+                    }
+                    let chunk = match self.decoder.lock() {
+                        Ok(mut d) => d.feed(&bytes, now),
+                        Err(_) => continue,
+                    };
+                    self.process_chunk(chunk, now);
+                    if let Some(ml) = &self.microlink {
+                        let cmds = match ml.lock() {
+                            Ok(mut p) => p.feed(&bytes),
+                            Err(_) => Vec::new(),
+                        };
+                        if !cmds.is_empty() {
+                            self.send_commands(cmds, now);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.disconnect();
+                    connected = false;
+                    self.state
+                        .set_actual_state(&self.endpoint_id, ActualState::Error);
+                    let delay = policy.delay(attempt);
+                    attempt = attempt.saturating_add(1);
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+
+    fn run_probe(self) {
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match self.state.admin_intent(&self.endpoint_id) {
+                Some(AdminIntent::PausedByHuman) | Some(AdminIntent::ReleasedToExternal) => {
+                    if self.state.actual_state(&self.endpoint_id) != Some(ActualState::Offline) {
+                        self.state
+                            .set_actual_state(&self.endpoint_id, ActualState::Offline);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                _ => {}
+            }
+            if self.state.actual_state(&self.endpoint_id) == Some(ActualState::SuspendedByFlash) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let backend = match self.probe_backends.lock() {
+                Ok(map) => map.get(&self.device_id).cloned(),
+                Err(_) => None,
+            };
+            let Some(backend) = backend else {
+                if self.state.actual_state(&self.endpoint_id) != Some(ActualState::Offline) {
+                    self.state
+                        .set_actual_state(&self.endpoint_id, ActualState::Offline);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let arbiter = {
+                let mut map = match self.probe_arbiters.lock() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+                map.entry(self.device_id.clone())
+                    .or_insert_with(|| Arc::new(ProbeArbiter::new(self.device_id.clone())))
+                    .clone()
+            };
+            let res = {
+                let _guard = arbiter.begin_read();
+                if self.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                backend.rtt_read(Duration::from_millis(10))
+            };
+            match res {
+                Ok(bytes) if !bytes.is_empty() => {
+                    if self.state.actual_state(&self.endpoint_id)
+                        != Some(ActualState::SuspendedByFlash)
+                    {
+                        self.state
+                            .set_actual_state(&self.endpoint_id, ActualState::Connected);
+                    }
+                    let now = self.clock.now_ns();
+                    if let Ok(mut ring) = self.ring.lock() {
+                        ring.push_event(RawEvent {
+                            endpoint_id: EndpointId(self.endpoint_id.clone()),
+                            ts_ns: now,
+                            dir: Direction::Rx,
+                            payload: bytes.clone(),
+                            flags: 0,
+                        });
+                    }
+                    let chunk = match self.decoder.lock() {
+                        Ok(mut d) => d.feed(&bytes, now),
+                        Err(_) => continue,
+                    };
+                    self.process_chunk(chunk, now);
+                }
+                Ok(_) => {
+                    if self.state.actual_state(&self.endpoint_id) != Some(ActualState::Connected)
+                        && self.state.actual_state(&self.endpoint_id)
+                            != Some(ActualState::SuspendedByFlash)
+                    {
+                        self.state
+                            .set_actual_state(&self.endpoint_id, ActualState::Connected);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => {
+                    self.state
+                        .set_actual_state(&self.endpoint_id, ActualState::Error);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+fn invalid_param(detail: &str) -> BenchError {
+    BenchError::new(
+        ErrorCode::ProbeBusy,
+        detail,
+        "Check the primitive JSON schema under schemas/tools/ and retry.",
+    )
+}
+
+fn endpoint_signatures(cfg: &WorkspaceConfig) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for dev in &cfg.devices {
+        for port in &dev.ports {
+            let ep = format!("{}.{}", dev.id, port.port_id);
+            let sig = serde_json::to_string(&(&dev.bind, &dev.elf_path, port)).unwrap_or_default();
+            out.insert(ep, sig);
+        }
+    }
+    out
+}
+
+/// Scan USB serial devices into the JSON shape returned by `bench_control(scan)`.
+pub fn scan_devices_json(roots: &DiscoveryRoots) -> Value {
+    let devices = discover_devices(roots);
+    json!({
+        "devices": devices.iter().map(|d| json!({
+            "key": d.key,
+            "usb_serial": d.usb_serial,
+            "by_path": d.by_path,
+            "vid": d.vid,
+            "pid": d.pid,
+            "dual_com_probe": d.is_dual_com_probe(),
+            "ports": d.ports.iter().map(|p| json!({
+                "tty": p.tty_name,
+                "dev_path": p.dev_path,
+                "by_id": p.by_id,
+                "by_path": p.by_path,
+                "interface_num": p.interface_num,
+                "interface_desc": p.interface_desc,
+                "usb_serial": p.usb_serial,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "count": devices.len(),
+    })
+}
+
+pub struct WorkspaceRuntime {
+    pub workspace_path: PathBuf,
+    config: Mutex<WorkspaceConfig>,
+    clock: Arc<SessionClock>,
+    pub state: StateActor,
+    auth: Mutex<AuthGuard>,
+    ring: Arc<Mutex<RamRing>>,
+    ports: Mutex<HashMap<String, Arc<PortRuntime>>>,
+    workers: Mutex<Vec<WorkerHandle>>,
+    probe_arbiters: Arc<Mutex<HashMap<String, Arc<ProbeArbiter>>>>,
+    probe_backends: Arc<Mutex<HashMap<String, Arc<dyn ProbeBackend>>>>,
+    symbols: Mutex<HashMap<String, ElfSymbolTable>>,
+    resolved_watches: Mutex<HashMap<String, Vec<ResolvedWatchSymbol>>>,
+    action_log: Mutex<Vec<ActionRecord>>,
+    next_act_id: AtomicU64,
+    next_ann_id: AtomicU64,
+    discovery_roots: DiscoveryRoots,
+    transport_factory: Arc<dyn TransportFactory>,
+}
+
+impl WorkspaceRuntime {
+    pub fn open(workspace_path: PathBuf) -> Result<Arc<Self>, BenchError> {
+        Self::open_with_roots(workspace_path, DiscoveryRoots::system())
+    }
+
+    pub fn open_with_roots(
+        workspace_path: PathBuf,
+        roots: DiscoveryRoots,
+    ) -> Result<Arc<Self>, BenchError> {
+        Self::open_internal(workspace_path, roots, Arc::new(SerialTransportFactory))
+    }
+
+    pub fn open_internal(
+        workspace_path: PathBuf,
+        roots: DiscoveryRoots,
+        factory: Arc<dyn TransportFactory>,
+    ) -> Result<Arc<Self>, BenchError> {
+        let workspace_path = normalize_workspace_path(&workspace_path);
+        if !workspace_path.is_file() {
+            return Err(workspace_not_found(
+                &workspace_path,
+                format!("workspace.toml not found at {}", workspace_path.display()),
+            ));
+        }
+        let cfg = load_workspace_file(&workspace_path)?;
+        let retention_ns = (cfg.recording.ram_ring_minutes.max(1) as i64) * 60 * 1_000_000_000;
+        let rt = Arc::new(Self {
+            workspace_path: workspace_path.clone(),
+            config: Mutex::new(cfg),
+            clock: Arc::new(SessionClock::new()),
+            state: StateActor::new(workspace_path.to_string_lossy().to_string()),
+            auth: Mutex::new(AuthGuard::default()),
+            ring: Arc::new(Mutex::new(RamRing::new(retention_ns))),
+            ports: Mutex::new(HashMap::new()),
+            workers: Mutex::new(Vec::new()),
+            probe_arbiters: Arc::new(Mutex::new(HashMap::new())),
+            probe_backends: Arc::new(Mutex::new(HashMap::new())),
+            symbols: Mutex::new(HashMap::new()),
+            resolved_watches: Mutex::new(HashMap::new()),
+            action_log: Mutex::new(Vec::new()),
+            next_act_id: AtomicU64::new(0),
+            next_ann_id: AtomicU64::new(0),
+            discovery_roots: roots,
+            transport_factory: factory,
+        });
+        rt.start_all();
+        Ok(rt)
+    }
+
+    fn start_all(&self) {
+        let cfg = self.config.lock().unwrap().clone();
+        for dev in &cfg.devices {
+            if let Some(elf) = &dev.elf_path {
+                let path = resolve_relative(&self.workspace_path, elf);
+                if let Err(e) = self.reload_symbols(dev, &path) {
+                    let ep = format!("{}.elf", dev.id);
+                    self.ring.lock().unwrap().push_log(
+                        &ep,
+                        self.clock.now_ns(),
+                        format!("WARN: failed to load ELF {}: {}", path.display(), e.detail),
+                    );
+                }
+            }
+            for port in &dev.ports {
+                self.start_port(dev, port);
+            }
+        }
+    }
+
+    fn start_port(&self, dev: &DeviceConfig, port: &PortConfig) {
+        let endpoint_id = format!("{}.{}", dev.id, port.port_id);
+        self.state
+            .ensure_port(endpoint_id.clone(), ActualState::Offline);
+        let parser = ParserKind::from_name(port.parser_name()).unwrap_or(ParserKind::RawText);
+        let channels: Vec<String> = if !port.watch_symbols.is_empty() {
+            port.watch_symbols.iter().map(|w| w.name.clone()).collect()
+        } else {
+            (0..port.channel_count()).map(|i| format!("ch{i}")).collect()
+        };
+        let idle_ns = port
+            .framing
+            .as_ref()
+            .and_then(|f| f.idle_ms)
+            .unwrap_or(20) as i64
+            * 1_000_000;
+        let decoder = Arc::new(Mutex::new(StreamDecoder::new(
+            parser,
+            port.channel_count(),
+            idle_ns,
+        )));
+        let sampler = Arc::new(Mutex::new(SamplingTracker::new(port.nominal_hz, false)));
+        let transport: Arc<Mutex<Box<dyn Transport + Send>>> =
+            Arc::new(Mutex::new(Box::new(NullTransport)));
+        let writer = Arc::new(WriteQueue::spawn(transport.clone()));
+        let microlink = if port.kind == "microlink_repl" {
+            Some(Arc::new(Mutex::new(MicrolinkReplPreset::new(
+                port.auto_init_mode.as_deref(),
+                &channels,
+            ))))
+        } else {
+            None
+        };
+        let rt = Arc::new(PortRuntime {
+            endpoint_id: endpoint_id.clone(),
+            device_id: dev.id.clone(),
+            port_id: port.port_id.clone(),
+            kind: port.kind.clone(),
+            parser,
+            channels: channels.clone(),
+            nominal_hz: port.nominal_hz,
+            transport: transport.clone(),
+            writer: writer.clone(),
+            decoder: decoder.clone(),
+            sampler: sampler.clone(),
+            microlink: microlink.clone(),
+        });
+        self.ports
+            .lock()
+            .unwrap()
+            .insert(endpoint_id.clone(), rt);
+        let worker_shutdown = Arc::new(AtomicBool::new(false));
+        let worker = PortWorker {
+            endpoint_id: endpoint_id.clone(),
+            device_id: dev.id.clone(),
+            channels,
+            device_cfg: dev.clone(),
+            port_cfg: port.clone(),
+            roots: self.discovery_roots.clone(),
+            factory: self.transport_factory.clone(),
+            transport,
+            writer,
+            ring: self.ring.clone(),
+            state: self.state.clone(),
+            decoder,
+            sampler,
+            microlink,
+            probe_arbiters: self.probe_arbiters.clone(),
+            probe_backends: self.probe_backends.clone(),
+            clock: self.clock.clone(),
+            shutdown: worker_shutdown.clone(),
+        };
+        let is_probe = port.kind == "rtt_swd";
+        let handle = std::thread::Builder::new()
+            .name(format!("emb-port-{endpoint_id}"))
+            .spawn(move || {
+                if is_probe {
+                    worker.run_probe();
+                } else {
+                    worker.run_serial();
+                }
+            })
+            .ok();
+        if let Some(join) = handle {
+            self.workers.lock().unwrap().push(WorkerHandle {
+                endpoint_id,
+                shutdown: worker_shutdown,
+                join: Some(join),
+            });
+        }
+    }
+
+    fn stop_endpoints(&self, endpoints: &HashSet<String>) {
+        let removed: Vec<WorkerHandle> = {
+            let mut workers = self.workers.lock().unwrap();
+            let mut keep = Vec::new();
+            let mut removed = Vec::new();
+            for h in workers.drain(..) {
+                if endpoints.contains(&h.endpoint_id) {
+                    removed.push(h);
+                } else {
+                    keep.push(h);
+                }
+            }
+            *workers = keep;
+            removed
+        };
+        for mut h in removed {
+            h.shutdown.store(true, Ordering::SeqCst);
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
+            }
+        }
+        let mut ports = self.ports.lock().unwrap();
+        for ep in endpoints {
+            ports.remove(ep);
+            self.state.remove_port(ep);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let handles: Vec<WorkerHandle> = {
+            let mut w = self.workers.lock().unwrap();
+            w.drain(..).collect()
+        };
+        for mut h in handles {
+            h.shutdown.store(true, Ordering::SeqCst);
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
+            }
+        }
+        self.ports.lock().unwrap().clear();
+    }
+
+    pub fn register_probe_backend(&self, device_id: &str, backend: Arc<dyn ProbeBackend>) {
+        self.probe_backends
+            .lock()
+            .unwrap()
+            .insert(device_id.to_string(), backend);
+    }
+
+    pub fn set_gpui_online(&self, online: bool) {
+        self.auth.lock().unwrap().gpui_online = online;
+    }
+
+    pub fn set_human_lock(&self, locked: bool) {
+        self.auth.lock().unwrap().human_lock = locked;
+        self.state.set_human_lock(locked);
+    }
+
+    pub fn set_port_admin_intent(&self, endpoint_id: &str, intent: AdminIntent) {
+        self.state.set_admin_intent(endpoint_id, intent);
+    }
+
+    pub fn state_snapshot(&self) -> StateSnapshot {
+        self.state.snapshot()
+    }
+
+    pub fn action_log(&self) -> Vec<ActionRecord> {
+        self.action_log.lock().unwrap().clone()
+    }
+
+    pub fn sampling_quality(&self, endpoint_id: &str) -> Option<SamplingQuality> {
+        self.ports
+            .lock()
+            .unwrap()
+            .get(endpoint_id)
+            .map(|rt| rt.sampler.lock().unwrap().quality())
+    }
+
+    pub fn resolved_watches(&self, device_id: &str) -> Vec<ResolvedWatchSymbol> {
+        self.resolved_watches
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn ring_logs_for_device(
+        &self,
+        device_id: &str,
+        window_ns: i64,
+        now_ns: i64,
+    ) -> Vec<LogEntry> {
+        self.ring
+            .lock()
+            .unwrap()
+            .recent_logs_for_device(device_id, window_ns, now_ns)
+    }
+
+    pub fn ring_gaps(&self) -> Vec<pipeline::ring::GapEntry> {
+        self.ring.lock().unwrap().gaps().to_vec()
+    }
+
+    pub fn sample_count(&self, endpoint_id: &str, channel_id: &str) -> usize {
+        self.ring
+            .lock()
+            .unwrap()
+            .sample_count(endpoint_id, channel_id)
+    }
+
+    pub fn probe_arbiter(&self, device_id: &str) -> Arc<ProbeArbiter> {
+        self.probe_arbiters
+            .lock()
+            .unwrap()
+            .entry(device_id.to_string())
+            .or_insert_with(|| Arc::new(ProbeArbiter::new(device_id.to_string())))
+            .clone()
+    }
+
+    fn backend_for(&self, device_id: &str) -> Arc<dyn ProbeBackend> {
+        if let Some(backend) = self.probe_backends.lock().unwrap().get(device_id).cloned() {
+            return backend;
+        }
+        #[cfg(feature = "probe-rs-backend")]
+        {
+            let chip = self
+                .config
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.id == device_id)
+                .and_then(|d| d.chip.clone())
+                .unwrap_or_else(|| "auto".to_string());
+            return Arc::new(transport::probe_rs_backend::ProbeRsBackend::new(chip));
+        }
+        #[cfg(not(feature = "probe-rs-backend"))]
+        {
+            Arc::new(UnavailableProbeBackend::new(
+                "probe-rs backend is not available in this build/host (enable feature `probe-rs-backend`)",
+            ))
+        }
+    }
+
+    fn port_runtime(&self, endpoint_id: &str) -> Result<Arc<PortRuntime>, BenchError> {
+        self.ports
+            .lock()
+            .unwrap()
+            .get(endpoint_id)
+            .cloned()
+            .ok_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("port runtime `{endpoint_id}` not found"),
+                    "Check workspace.toml port configuration or run `emb ctl scan`.",
+                )
+            })
+    }
+
+    fn reload_symbols(
+        &self,
+        dev: &DeviceConfig,
+        elf_path: &Path,
+    ) -> Result<Vec<ResolvedWatchSymbol>, BenchError> {
+        let bytes = std::fs::read(elf_path).map_err(|e| {
+            BenchError::new(
+                ErrorCode::SymbolSizeMismatch,
+                format!("cannot read ELF {}: {e}", elf_path.display()),
+                "Check `elf_path` in workspace.toml or pass `--elf-path <file>`.",
+            )
+        })?;
+        let table = parse_elf_symbols(&bytes)?;
+        let mut all = Vec::new();
+        for port in &dev.ports {
+            if !port.watch_symbols.is_empty() {
+                let resolved = resolve_watch_symbols(&table, &port.watch_symbols)?;
+                all.extend(resolved);
+            }
+        }
+        self.symbols.lock().unwrap().insert(dev.id.clone(), table);
+        self.resolved_watches
+            .lock()
+            .unwrap()
+            .insert(dev.id.clone(), all.clone());
+        Ok(all)
+    }
+
+    pub fn observe(&self, focus: Option<String>, window_sec: f64) -> ObserveSummary {
+        let now_ns = self.clock.now_ns();
+        let window_sec = if window_sec.is_finite() && window_sec > 0.0 {
+            window_sec
+        } else {
+            10.0
+        };
+        let window_ns = (window_sec * 1e9) as i64;
+        let cfg = self.config.lock().unwrap().clone();
+        let snap = self.state.snapshot();
+        let port_rt: Vec<Arc<PortRuntime>> = self.ports.lock().unwrap().values().cloned().collect();
+        let mut quality_by_ep: HashMap<String, (SamplingQuality, bool)> = HashMap::new();
+        for p in &port_rt {
+            if let Ok(s) = p.sampler.lock() {
+                quality_by_ep.insert(p.endpoint_id.clone(), (s.quality(), s.has_data()));
+            }
+        }
+        let ring = self.ring.lock().unwrap();
+        let mut focus_window = format!("last {window_sec:.1}s");
+        let mut focus_device: Option<String> = None;
+        let mut focus_ann: Option<Annotation> = None;
+        if let Some(f) = focus.as_deref() {
+            if let Some(ann) = ring.annotation(f) {
+                focus_ann = Some(ann);
+            } else {
+                focus_device = Some(f.to_string());
+                focus_window = format!("focus:{f} last {window_sec:.1}s");
+            }
+        } else if let Some(ann) = ring.latest_unprocessed_annotation() {
+            focus_ann = Some(ann);
+        }
+        if let Some(ann) = &focus_ann {
+            focus_window = format!(
+                "annotation:{} [{}..{}] {}",
+                ann.annotation_id, ann.start_ts_ns, ann.end_ts_ns, ann.label
+            );
+            if ann.device_id.is_some() {
+                focus_device = ann.device_id.clone();
+            }
+        }
+        let annotation_window = focus_ann.as_ref().map(|a| (a.start_ts_ns, a.end_ts_ns));
+        let mut devices = Vec::new();
+        for dev in &cfg.devices {
+            let entries: Vec<LogEntry> = if let Some((s, e)) = annotation_window {
+                if focus_device.as_deref() == Some(dev.id.as_str()) {
+                    ring.recent_logs_for_device(&dev.id, (e - s).max(1), e)
+                        .into_iter()
+                        .filter(|l| l.ts_ns >= s && l.ts_ns <= e)
+                        .collect()
+                } else {
+                    ring.recent_logs_for_device(&dev.id, window_ns, now_ns)
+                }
+            } else {
+                ring.recent_logs_for_device(&dev.id, window_ns, now_ns)
+            };
+            let mut anomalies = detect_anomalies(&entries, 8);
+            if let Some(ann) = &focus_ann {
+                if ann.device_id.as_deref() == Some(dev.id.as_str()) || ann.device_id.is_none() {
+                    let a = format!("ANNOTATION: {}", ann.label);
+                    if !anomalies.contains(&a) {
+                        anomalies.insert(0, a);
+                    }
+                }
+            }
+            for port in &dev.ports {
+                let ep = format!("{}.{}", dev.id, port.port_id);
+                if let Some((q, has_data)) = quality_by_ep.get(&ep) {
+                    if *has_data {
+                        for w in &q.warnings {
+                            let msg = format!("QUALITY {ep}: {}", w.reason_code);
+                            if !anomalies.contains(&msg) {
+                                anomalies.push(msg);
+                            }
+                        }
+                    }
+                }
+                if let Some(actual) = snap
+                    .ports
+                    .iter()
+                    .find(|p| p.endpoint_id.0 == ep)
+                    .map(|p| p.actual_state)
+                {
+                    if matches!(actual, ActualState::Error | ActualState::Offline) {
+                        let msg = format!("PORT {ep}: {actual:?}");
+                        if !anomalies.contains(&msg) {
+                            anomalies.push(msg);
+                        }
+                    }
+                }
+            }
+            let max_log_lines = if focus_device.is_some() {
+                if focus_device.as_deref() == Some(dev.id.as_str()) {
+                    10
+                } else {
+                    4
+                }
+            } else {
+                6
+            };
+            let logs = fold_logs(&entries, max_log_lines);
+            devices.push(DeviceSummary {
+                device_id: dev.id.clone(),
+                alias: dev.display_alias().to_string(),
+                note: dev.note.clone(),
+                anomalies,
+                logs,
+            });
+        }
+        let mut summary = ObserveSummary {
+            state_rev: snap.state_rev,
+            focus_window,
+            devices,
+            spectral_hints: None,
+            digital_edges: None,
+            truncated: false,
+        };
+        summary.enforce_budget(OBSERVE_MAX_BYTES);
+        summary
+    }
+
+    fn health_json(&self, dev: &DeviceConfig, endpoint: &str) -> Value {
+        let snap = self.state.snapshot();
+        let ports_map = self.ports.lock().unwrap().clone();
+        let now = self.clock.now_ns();
+        let (log_count, sample_counts): (usize, HashMap<String, usize>) = {
+            let ring = self.ring.lock().unwrap();
+            let log_count = dev
+                .ports
+                .iter()
+                .map(|p| {
+                    let ep = format!("{}.{}", dev.id, p.port_id);
+                    ring.recent_logs_for_endpoint(&ep, 60_000_000_000, now).len()
+                })
+                .sum();
+            let mut counts = HashMap::new();
+            for p in &dev.ports {
+                let ep = format!("{}.{}", dev.id, p.port_id);
+                for ch in ring.channel_ids(&ep) {
+                    counts.insert(format!("{ep}/{ch}"), ring.sample_count(&ep, &ch));
+                }
+            }
+            (log_count, counts)
+        };
+        let mut ports_json = Vec::new();
+        for port in &dev.ports {
+            let ep = format!("{}.{}", dev.id, port.port_id);
+            let state_view = snap.ports.iter().find(|p| p.endpoint_id.0 == ep);
+            let quality = ports_map
+                .get(&ep)
+                .map(|rt| serde_json::to_value(rt.sampler.lock().unwrap().quality()).unwrap_or(Value::Null));
+            let counts: Vec<Value> = ports_map
+                .get(&ep)
+                .map(|rt| {
+                    rt.channels
+                        .iter()
+                        .map(|ch| {
+                            json!({
+                                "channel": ch,
+                                "count": sample_counts
+                                    .get(&format!("{ep}/{ch}"))
+                                    .copied()
+                                    .unwrap_or(0)
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ports_json.push(json!({
+                "endpoint_id": ep,
+                "actual_state": state_view.map(|v| v.actual_state),
+                "admin_intent": state_view.map(|v| v.admin_intent),
+                "quality": quality,
+                "sample_counts": counts,
+            }));
+        }
+        let symbols: Vec<Value> = self
+            .resolved_watches
+            .lock()
+            .unwrap()
+            .get(&dev.id)
+            .map(|v| {
+                v.iter()
+                    .map(|s| json!({"name": s.name, "address": s.address, "size": s.size}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "state_rev": snap.state_rev,
+            "device_id": dev.id,
+            "endpoint": endpoint,
+            "ports": ports_json,
+            "log_count_60s": log_count,
+            "symbols": symbols,
+        })
+    }
+
+    fn record_transaction_gaps(
+        &self,
+        dev: &DeviceConfig,
+        start_ns: i64,
+        end_ns: i64,
+        reason: &str,
+    ) -> usize {
+        let mut count = 0;
+        let mut ring = self.ring.lock().unwrap();
+        for port in &dev.ports {
+            if matches!(
+                port.kind.as_str(),
+                "rtt_swd" | "microlink_repl" | "rtt_vcp"
+            ) {
+                let ep = format!("{}.{}", dev.id, port.port_id);
+                ring.add_gap(&ep, start_ns, end_ns, reason);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn reset_after_transaction(&self, dev: &DeviceConfig) -> Vec<String> {
+        let ports: Vec<Arc<PortRuntime>> = self
+            .ports
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.device_id == dev.id)
+            .cloned()
+            .collect();
+        let mut all_cmds = Vec::new();
+        for p in &ports {
+            if let Ok(mut dec) = p.decoder.lock() {
+                dec.mark_reset();
+            }
+            if let Some(ml) = &p.microlink {
+                let cmds = match ml.lock() {
+                    Ok(mut preset) => preset.reset_after_flash(),
+                    Err(_) => Vec::new(),
+                };
+                for cmd in &cmds {
+                    let mut payload = cmd.clone().into_bytes();
+                    payload.push(b'\n');
+                    let _ = p.writer.enqueue_async(payload.clone());
+                    if let Ok(mut ring) = self.ring.lock() {
+                        ring.push_event(RawEvent {
+                            endpoint_id: EndpointId(p.endpoint_id.clone()),
+                            ts_ns: self.clock.now_ns(),
+                            dir: Direction::Tx,
+                            payload,
+                            flags: 0,
+                        });
+                    }
+                }
+                all_cmds.extend(cmds);
+            }
+        }
+        all_cmds
+    }
+
+    fn transaction_flash(&self, dev: &DeviceConfig, elf_path: &Path) -> Result<Value, BenchError> {
+        let arbiter = self.probe_arbiter(&dev.id);
+        let endpoints: Vec<String> = dev
+            .ports
+            .iter()
+            .map(|p| format!("{}.{}", dev.id, p.port_id))
+            .collect();
+        for ep in &endpoints {
+            self.state
+                .set_actual_state(ep, ActualState::SuspendedByFlash);
+        }
+        let start_ns = self.clock.now_ns();
+        let backend = self.backend_for(&dev.id);
+        let flash_res: Result<FlashOutcome, BenchError>;
+        let mut symbols_res: Result<Vec<ResolvedWatchSymbol>, BenchError> = Ok(Vec::new());
+        {
+            let _guard = arbiter.begin_exclusive("flash");
+            flash_res = backend.flash(elf_path);
+            if flash_res.is_ok() {
+                symbols_res = self.reload_symbols(dev, elf_path);
+            }
+        }
+        let end_ns = self.clock.now_ns();
+        let gaps_recorded = self.record_transaction_gaps(dev, start_ns, end_ns, "flash");
+        let mut microlink_commands = Vec::new();
+        if flash_res.is_ok() {
+            microlink_commands = self.reset_after_transaction(dev);
+        }
+        for ep in &endpoints {
+            self.state.set_actual_state(ep, ActualState::Connected);
+        }
+        let outcome = flash_res?;
+        let resolved = symbols_res?;
+        Ok(json!({
+            "flash": {
+                "backend": outcome.backend,
+                "bytes_written": outcome.bytes_written,
+                "verified": outcome.verified,
+            },
+            "elf_path": elf_path.display().to_string(),
+            "symbols": resolved.iter().map(|s| json!({"name": s.name, "address": s.address, "size": s.size, "type": s.ty})).collect::<Vec<_>>(),
+            "symbols_reloaded": !resolved.is_empty(),
+            "symbol_count": resolved.len(),
+            "gaps_recorded": gaps_recorded,
+            "suspended_ms": (end_ns - start_ns) as f64 / 1e6,
+            "microlink_reinit_commands": microlink_commands,
+        }))
+    }
+
+    fn transaction_reset(&self, dev: &DeviceConfig) -> Result<Value, BenchError> {
+        let arbiter = self.probe_arbiter(&dev.id);
+        let endpoints: Vec<String> = dev
+            .ports
+            .iter()
+            .map(|p| format!("{}.{}", dev.id, p.port_id))
+            .collect();
+        for ep in &endpoints {
+            self.state
+                .set_actual_state(ep, ActualState::SuspendedByFlash);
+        }
+        let start_ns = self.clock.now_ns();
+        let backend = self.backend_for(&dev.id);
+        let res = {
+            let _guard = arbiter.begin_exclusive("reset");
+            backend.reset()
+        };
+        let end_ns = self.clock.now_ns();
+        let gaps_recorded = self.record_transaction_gaps(dev, start_ns, end_ns, "reset");
+        let mut microlink_commands = Vec::new();
+        if res.is_ok() {
+            microlink_commands = self.reset_after_transaction(dev);
+        }
+        for ep in &endpoints {
+            self.state.set_actual_state(ep, ActualState::Connected);
+        }
+        res?;
+        Ok(json!({
+            "reset": true,
+            "gaps_recorded": gaps_recorded,
+            "duration_ms": (end_ns - start_ns) as f64 / 1e6,
+            "microlink_reinit_commands": microlink_commands,
+        }))
+    }
+
+    fn required_grant(action: &str) -> Result<GrantLevel, BenchError> {
+        match action {
+            "tx" => Ok(GrantLevel::Tx),
+            "repl_exec" | "flash" | "reset" | "release_probe" | "reattach" => {
+                Ok(GrantLevel::Flash)
+            }
+            other => Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("unknown bench_act action `{other}`"),
+                "Use one of: tx, repl_exec, flash, reset, release_probe, reattach.",
+            )),
+        }
+    }
+
+    pub fn act(&self, params: ActParams) -> Result<ActResult, BenchError> {
+        let action = params.action.as_str();
+        let required = Self::required_grant(action)?;
+        if params.with_logic {
+            return Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                "`--with-logic` capture is delivered in Stage 5",
+                "Retry without with_logic; VCD/CSV import and LogicCaptureBackend land in Stage 5.",
+            ));
+        }
+        let cfg = self.config.lock().unwrap().clone();
+        let dev = cfg
+            .devices
+            .iter()
+            .find(|d| d.id == params.device_id)
+            .cloned()
+            .ok_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("unknown device `{}`", params.device_id),
+                    "Run `emb ctl scan` or check device ids in workspace.toml.",
+                )
+            })?;
+        let target_port: Option<PortConfig> = match &params.port_id {
+            Some(pid) => Some(
+                dev.ports
+                    .iter()
+                    .find(|p| &p.port_id == pid)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BenchError::new(
+                            ErrorCode::ProbeBusy,
+                            format!("unknown port `{pid}` on device `{}`", dev.id),
+                            "Check port_id in workspace.toml.",
+                        )
+                    })?,
+            ),
+            None => {
+                if matches!(action, "tx" | "repl_exec") {
+                    if dev.ports.len() == 1 {
+                        Some(dev.ports[0].clone())
+                    } else {
+                        return Err(BenchError::new(
+                            ErrorCode::ProbeBusy,
+                            format!(
+                                "device `{}` has {} ports; specify port_id",
+                                dev.id,
+                                dev.ports.len()
+                            ),
+                            "Pass `--port-id <port_id>`.",
+                        ));
+                    }
+                } else {
+                    dev.ports.first().cloned()
+                }
+            }
+        };
+        let endpoint = match &target_port {
+            Some(p) => format!("{}.{}", dev.id, p.port_id),
+            None => format!("{}.", dev.id),
+        };
+        {
+            let mut auth = self.auth.lock().unwrap();
+            for g in &params.grants {
+                match g.kind.as_str() {
+                    "tx" => auth.grant(g.device_id.clone(), GrantLevel::Tx),
+                    "flash" => auth.grant(g.device_id.clone(), GrantLevel::Flash),
+                    other => {
+                        return Err(BenchError::new(
+                            ErrorCode::GrantRequired,
+                            format!("unknown grant kind `{other}`"),
+                            "Use `--grant-tx=<device_id>` or `--grant-flash=<device_id>`.",
+                        ))
+                    }
+                }
+            }
+            let intent = if matches!(action, "tx" | "repl_exec") {
+                self.state
+                    .admin_intent(&endpoint)
+                    .unwrap_or(AdminIntent::Auto)
+            } else {
+                let any_paused = dev.ports.iter().any(|p| {
+                    self.state.admin_intent(&format!("{}.{}", dev.id, p.port_id))
+                        == Some(AdminIntent::PausedByHuman)
+                });
+                if any_paused {
+                    AdminIntent::PausedByHuman
+                } else {
+                    AdminIntent::Auto
+                }
+            };
+            auth.check_write(&dev.id, intent, required)?;
+        }
+        let before = self.health_json(&dev, &endpoint);
+        let act_id = format!(
+            "act-{}",
+            self.next_act_id.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        let mut port_id_out: Option<String> = target_port.as_ref().map(|p| p.port_id.clone());
+        let extra: Value;
+        match action {
+            "tx" => {
+                let p = target_port.as_ref().expect("tx requires port");
+                let ep = format!("{}.{}", dev.id, p.port_id);
+                let rt = self.port_runtime(&ep)?;
+                let payload = params.payload.clone().unwrap_or_default().into_bytes();
+                rt.writer.enqueue(payload.clone())?;
+                let now = self.clock.now_ns();
+                self.ring.lock().unwrap().push_event(RawEvent {
+                    endpoint_id: EndpointId(ep.clone()),
+                    ts_ns: now,
+                    dir: Direction::Tx,
+                    payload: payload.clone(),
+                    flags: 0,
+                });
+                port_id_out = Some(p.port_id.clone());
+                extra = json!({"bytes_sent": payload.len(), "endpoint": ep});
+            }
+            "repl_exec" => {
+                let p = target_port.as_ref().expect("repl_exec requires port");
+                let ep = format!("{}.{}", dev.id, p.port_id);
+                let rt = self.port_runtime(&ep)?;
+                let mut payload = params.payload.clone().unwrap_or_default().into_bytes();
+                payload.push(b'\n');
+                rt.writer.enqueue(payload.clone())?;
+                let now = self.clock.now_ns();
+                self.ring.lock().unwrap().push_event(RawEvent {
+                    endpoint_id: EndpointId(ep.clone()),
+                    ts_ns: now,
+                    dir: Direction::Tx,
+                    payload: payload.clone(),
+                    flags: 0,
+                });
+                std::thread::sleep(Duration::from_millis(30));
+                let recent_logs: Vec<String> = {
+                    let ring = self.ring.lock().unwrap();
+                    let logs = ring.recent_logs_for_endpoint(
+                        &ep,
+                        5_000_000_000,
+                        self.clock.now_ns(),
+                    );
+                    logs.into_iter()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|l| l.text)
+                        .collect()
+                };
+                port_id_out = Some(p.port_id.clone());
+                extra = json!({
+                    "bytes_sent": payload.len(),
+                    "endpoint": ep,
+                    "repl_command": params.payload.clone(),
+                    "recent_logs": recent_logs,
+                });
+            }
+            "flash" => {
+                let elf_value = params
+                    .elf_path
+                    .clone()
+                    .or_else(|| dev.elf_path.clone())
+                    .ok_or_else(|| {
+                        BenchError::new(
+                            ErrorCode::ProbeBusy,
+                            format!("device `{}` has no elf_path configured", dev.id),
+                            "Set `elf_path` in workspace.toml or pass `--elf-path <file>`.",
+                        )
+                    })?;
+                let elf_path = resolve_relative(&self.workspace_path, &elf_value);
+                extra = self.transaction_flash(&dev, &elf_path)?;
+            }
+            "reset" => {
+                extra = self.transaction_reset(&dev)?;
+            }
+            "release_probe" => {
+                let backend = self.backend_for(&dev.id);
+                backend.release()?;
+                let endpoints: Vec<String> = dev
+                    .ports
+                    .iter()
+                    .map(|p| format!("{}.{}", dev.id, p.port_id))
+                    .collect();
+                for ep in &endpoints {
+                    self.state
+                        .set_admin_intent(ep, AdminIntent::ReleasedToExternal);
+                    self.state.set_actual_state(ep, ActualState::Offline);
+                }
+                extra = json!({"released": true, "ports": endpoints});
+            }
+            "reattach" => {
+                let backend = self.backend_for(&dev.id);
+                backend.reattach()?;
+                let endpoints: Vec<String> = dev
+                    .ports
+                    .iter()
+                    .map(|p| format!("{}.{}", dev.id, p.port_id))
+                    .collect();
+                for ep in &endpoints {
+                    self.state.set_admin_intent(ep, AdminIntent::Auto);
+                }
+                let serial_eps: Vec<String> = dev
+                    .ports
+                    .iter()
+                    .filter(|p| p.kind != "rtt_swd")
+                    .map(|p| format!("{}.{}", dev.id, p.port_id))
+                    .collect();
+                let deadline = Instant::now() + Duration::from_millis(800);
+                loop {
+                    if serial_eps.is_empty() {
+                        break;
+                    }
+                    let snap = self.state.snapshot();
+                    let all_connected = serial_eps.iter().all(|ep| {
+                        snap.ports.iter().any(|p| {
+                            p.endpoint_id.0 == *ep && p.actual_state == ActualState::Connected
+                        })
+                    });
+                    if all_connected || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let snap = self.state.snapshot();
+                let connected_ports: Vec<String> = serial_eps
+                    .iter()
+                    .filter(|ep| {
+                        snap.ports.iter().any(|p| {
+                            p.endpoint_id.0 == **ep && p.actual_state == ActualState::Connected
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                extra = json!({
+                    "reattached": true,
+                    "ports": endpoints,
+                    "connected_ports": connected_ports,
+                });
+            }
+            _ => unreachable!(),
+        }
+        let mut after = self.health_json(&dev, &endpoint);
+        if let (Some(obj), Value::Object(extra_obj)) = (after.as_object_mut(), extra) {
+            for (k, v) in extra_obj {
+                obj.insert(k, v);
+            }
+        }
+        let mut annotation_processed = false;
+        if let Some(ann_id) = &params.ref_annotation_id {
+            annotation_processed = self.ring.lock().unwrap().mark_annotation_processed(ann_id);
+        }
+        if annotation_processed {
+            if let Some(obj) = after.as_object_mut() {
+                obj.insert("annotation_processed".into(), json!(true));
+            }
+        }
+        let record = ActionRecord {
+            act_id: act_id.clone(),
+            ts_ns: self.clock.now_ns(),
+            device_id: dev.id.clone(),
+            action: action.to_string(),
+            params_json: serde_json::to_string(&params).unwrap_or_default(),
+            ref_annotation_id: params.ref_annotation_id.clone(),
+            before_summary: before.to_string(),
+            after_summary: after.to_string(),
+            state_rev: self.state.state_rev(),
+        };
+        self.action_log.lock().unwrap().push(record);
+        Ok(ActResult {
+            act_id,
+            device_id: dev.id,
+            port_id: port_id_out,
+            action: action.to_string(),
+            before,
+            after,
+        })
+    }
+
+    pub fn control(
+        &self,
+        action: &str,
+        device_id: Option<&str>,
+        params: Value,
+    ) -> Result<Value, BenchError> {
+        match action {
+            "scan" => Ok(scan_devices_json(&self.discovery_roots)),
+            "apply_config" => {
+                let cfg = if let Some(toml_text) = params
+                    .get("config_toml")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| params.get("workspace_toml").and_then(|v| v.as_str()))
+                {
+                    parse_workspace_toml(toml_text)?
+                } else if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
+                    let p = resolve_relative(&self.workspace_path, path);
+                    load_workspace_file(&p)?
+                } else {
+                    return Err(invalid_param(
+                        "apply_config requires `config_toml` or `path`",
+                    ));
+                };
+                self.apply_config(cfg)
+            }
+            "update_note" => self.control_update_note(device_id, &params),
+            "add_annotation" => self.control_add_annotation(device_id, &params),
+            "import_vcd" => Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                "import_vcd is delivered in Stage 5",
+                "Stage 1 supports scan, apply_config, update_note, add_annotation; VCD/CSV import lands in Stage 5.",
+            )),
+            other => Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("unknown bench_control action `{other}`"),
+                "Use one of: scan, apply_config, import_vcd, update_note, add_annotation.",
+            )),
+        }
+    }
+
+    fn control_update_note(
+        &self,
+        device_id: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, BenchError> {
+        let dev_id = device_id
+            .map(|s| s.to_string())
+            .or_else(|| {
+                params
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .ok_or_else(|| invalid_param("update_note requires device_id"))?;
+        let note_val = params
+            .get("note")
+            .ok_or_else(|| invalid_param("update_note requires `note` (string or null)"))?;
+        let note = match note_val {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(invalid_param("`note` must be a string or null")),
+        };
+        let mut cfg = self.config.lock().unwrap().clone();
+        let dev = cfg
+            .devices
+            .iter_mut()
+            .find(|d| d.id == dev_id)
+            .ok_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("unknown device `{dev_id}`"),
+                    "Check device ids in workspace.toml.",
+                )
+            })?;
+        dev.note = note.clone();
+        save_workspace_file(&self.workspace_path, &cfg)?;
+        *self.config.lock().unwrap() = cfg;
+        self.state.bump();
+        Ok(json!({"device_id": dev_id, "note": note}))
+    }
+
+    fn control_add_annotation(
+        &self,
+        device_id: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, BenchError> {
+        let start = params
+            .get("start_ts_ns")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| invalid_param("add_annotation requires integer start_ts_ns"))?;
+        let end = params
+            .get("end_ts_ns")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| invalid_param("add_annotation requires integer end_ts_ns"))?;
+        if end < start {
+            return Err(invalid_param("end_ts_ns must be >= start_ts_ns"));
+        }
+        let label = params
+            .get("label")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid_param("add_annotation requires string label"))?
+            .to_string();
+        let dev_id = device_id.map(|s| s.to_string()).or_else(|| {
+            params
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+        if let Some(d) = &dev_id {
+            let cfg = self.config.lock().unwrap();
+            if !cfg.devices.iter().any(|x| &x.id == d) {
+                return Err(BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("unknown device `{d}`"),
+                    "Check device ids in workspace.toml.",
+                ));
+            }
+        }
+        let id = format!(
+            "ann-{}",
+            self.next_ann_id.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        let ann = self.ring.lock().unwrap().add_annotation(
+            id.clone(),
+            dev_id.clone(),
+            start,
+            end,
+            label.clone(),
+        );
+        self.state.bump();
+        Ok(json!({
+            "annotation_id": ann.annotation_id,
+            "device_id": ann.device_id,
+            "start_ts_ns": ann.start_ts_ns,
+            "end_ts_ns": ann.end_ts_ns,
+            "label": ann.label,
+            "processed": ann.processed,
+        }))
+    }
+
+    pub fn apply_config(&self, new_cfg: WorkspaceConfig) -> Result<Value, BenchError> {
+        new_cfg.validate()?;
+        save_workspace_file(&self.workspace_path, &new_cfg)?;
+        let old_cfg = {
+            let mut c = self.config.lock().unwrap();
+            let old = c.clone();
+            *c = new_cfg.clone();
+            old
+        };
+        let old_sigs = endpoint_signatures(&old_cfg);
+        let new_sigs = endpoint_signatures(&new_cfg);
+        let mut to_stop = HashSet::new();
+        for (ep, sig) in &old_sigs {
+            if new_sigs.get(ep) != Some(sig) {
+                to_stop.insert(ep.clone());
+            }
+        }
+        let stopped: Vec<String> = to_stop.iter().cloned().collect();
+        self.stop_endpoints(&to_stop);
+        let mut started = Vec::new();
+        for dev in &new_cfg.devices {
+            for port in &dev.ports {
+                let ep = format!("{}.{}", dev.id, port.port_id);
+                if old_sigs.get(&ep) != new_sigs.get(&ep) {
+                    self.start_port(dev, port);
+                    started.push(ep);
+                }
+            }
+        }
+        let kept: Vec<String> = new_sigs
+            .keys()
+            .filter(|ep| old_sigs.get(*ep) == new_sigs.get(*ep))
+            .cloned()
+            .collect();
+        self.state.bump();
+        Ok(json!({
+            "applied": true,
+            "started": started,
+            "stopped": stopped,
+            "kept": kept,
+            "device_count": new_cfg.devices.len(),
+        }))
+    }
+}
+
+impl Drop for WorkspaceRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

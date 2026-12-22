@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+pub mod duck;
+pub mod hot_tail;
+pub mod meta;
+pub mod parquet_store;
+pub mod spt;
+
+pub use duck::{duckdb_available, query_sql, SqlResult};
+pub use meta::*;
+pub use spt::{spt_dir_for_workspace, FlushStats, SptConfig, SptStore};
+
 pub const META_SCHEMA_SQL: &str = include_str!("../sql/meta_schema.sql");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

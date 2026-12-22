@@ -3,7 +3,7 @@ use daemon::core::DaemonCore;
 use daemon::doctor::{render_human, run_doctor};
 use daemon::ipc::{default_socket_path, send_request};
 use daemon::resolve_workspace_path;
-use daemon::rpc::{ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope};
+use daemon::rpc::{ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope, SqlParams};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -131,12 +131,12 @@ fn run() -> CliResult {
         "ctl" => cmd_ctl(rest),
         "doctor" => cmd_doctor(rest),
         "mcp" => cmd_mcp(rest),
-        "spectrum" | "sql" => {
-            let stage = if cmd == "spectrum" { 3 } else { 2 };
+        "sql" => cmd_sql(rest),
+        "spectrum" => {
             let err = BenchError::new(
                 ErrorCode::ProbeBusy,
-                format!("`emb {cmd}` is delivered in Stage {stage}"),
-                "Use `emb observe` / `emb act` / `emb ctl` for Stage 1.",
+                "`emb spectrum` is delivered in Stage 3",
+                "Use `emb observe` / `emb sql` / `emb act` / `emb ctl` for Stage 2.",
             );
             println!("{}", serde_json::to_string(&err).unwrap_or_default());
             Ok(ExitCode::from(1))
@@ -179,6 +179,47 @@ fn cmd_observe(args: &[String]) -> CliResult {
     dispatch(
         &socket,
         RpcEnvelope::new("observe", Some(ws.to_string_lossy().into_owned()), params),
+    )
+}
+
+fn cmd_sql(args: &[String]) -> CliResult {
+    let mut sql = None;
+    let mut limit = None;
+    let mut workspace = None;
+    let mut socket = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--sql" => sql = Some(next_value(args, &mut i, inline)?),
+            "--limit" => {
+                let v = next_value(args, &mut i, inline)?;
+                limit = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| usage_error("--limit must be an integer"))?,
+                );
+            }
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
+            other if !other.starts_with("--") && sql.is_none() => {
+                sql = Some(args[i].clone());
+            }
+            other => return Err(usage_error(&format!("unknown sql flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let sql = sql.ok_or_else(|| usage_error("sql requires a SELECT statement"))?;
+    let ws = resolve_cli_workspace(workspace, true)?.expect("required workspace");
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let params = serde_json::to_value(SqlParams {
+        sql,
+        limit,
+        workspace: None,
+    })
+    .unwrap();
+    dispatch(
+        &socket,
+        RpcEnvelope::new("sql", Some(ws.to_string_lossy().into_owned()), params),
     )
 }
 
@@ -462,6 +503,7 @@ fn print_help() {
          \n\
          Usage:\n\
          \x20 emb observe [--focus <device|annotation>] [--window-sec N] [--workspace PATH]\n\
+         \x20 emb sql [--sql] <SELECT ...> [--limit N] [--workspace PATH]\n\
          \x20 emb act --device-id <dev> --action <tx|repl_exec|flash|reset|release_probe|reattach>\n\
          \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\
          \x20         [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\

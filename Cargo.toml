@@ -23,10 +23,12 @@ object = { version = "0.41", default-features = false, features = ["read", "std"
 toml = "1.2"
 serialport = { version = "4.10", default-features = false }
 nix = { version = "0.32", features = ["term", "fs", "poll"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+arrow = { version = "60.2.0", default-features = false }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap"] }
+duckdb = "1.20001.0"
 
 core-model = { path = "crates/core-model" }
 transport = { path = "crates/transport" }
 pipeline = { path = "crates/pipeline" }
-dsp = { path = "crates/dsp" }
 storage = { path = "crates/storage" }
-daemon = { path = "crates/daemon" }

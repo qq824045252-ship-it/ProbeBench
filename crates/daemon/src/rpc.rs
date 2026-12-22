@@ -52,6 +52,15 @@ pub struct ActResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlParams {
+    pub sql: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlParams {
     pub action: String,
     #[serde(default)]

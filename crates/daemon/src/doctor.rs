@@ -74,30 +74,6 @@ fn find_udev_rules() -> Option<PathBuf> {
     None
 }
 
-fn find_libduckdb() -> Option<PathBuf> {
-    let candidates = [
-        "/usr/lib/libduckdb.so",
-        "/usr/lib64/libduckdb.so",
-        "/usr/local/lib/libduckdb.so",
-        "/usr/lib/x86_64-linux-gnu/libduckdb.so",
-    ];
-    for c in candidates {
-        let p = Path::new(c);
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-    }
-    if let Ok(out) = Command::new("ldconfig").arg("-p").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.contains("libduckdb.so") {
-                return Some(PathBuf::from("libduckdb.so"));
-            }
-        }
-    }
-    None
-}
-
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
@@ -136,15 +112,15 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
         Some("printf '%s\\n' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0d28\", MODE=\"0666\"' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0483\", MODE=\"0666\"' 'SUBSYSTEM==\"tty\", KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0d28\", MODE=\"0666\"' 'SUBSYSTEM==\"tty\", KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0483\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/99-embeddedbench-daplink.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"),
     ));
 
-    let duckdb = find_libduckdb();
+    let duckdb = storage::duckdb_available();
     checks.push(check(
         "libduckdb",
-        duckdb.is_some(),
+        duckdb.is_ok(),
         match &duckdb {
-            Some(p) => format!("libduckdb found: {}", p.display()),
-            None => "libduckdb.so not found (required by Stage 2 bench_sql)".into(),
+            Ok(v) => format!("DuckDB runtime available: {v}"),
+            Err(e) => format!("DuckDB runtime unavailable: {e}"),
         },
-        Some("sudo pacman -S duckdb  # or install libduckdb for your distro"),
+        Some("Ensure libduckdb.so is discoverable (or rebuild with the duckdb crate's download-lib/bundled support)"),
     ));
 
     let sigrok = find_in_path("sigrok-cli");

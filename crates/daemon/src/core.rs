@@ -5,7 +5,7 @@
 use crate::config::normalize_workspace_path;
 use crate::doctor::run_doctor;
 use crate::engine::{scan_devices_json, WorkspaceRuntime};
-use crate::rpc::{ActParams, ControlParams, ObserveParams, RpcEnvelope, RpcResponse};
+use crate::rpc::{ActParams, ControlParams, ObserveParams, RpcEnvelope, RpcResponse, SqlParams};
 use core_model::{BenchError, ErrorCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -175,18 +175,36 @@ impl DaemonCore {
                     )
                 })
             }
-            "spectrum" | "sql" => Err(BenchError::new(
+            "sql" => {
+                let p: SqlParams = serde_json::from_value(env.params.clone()).map_err(|e| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("invalid sql params: {e}"),
+                        "Pass sql and optional limit/workspace per schema.",
+                    )
+                })?;
+                let ws_arg = env.workspace.clone().or(p.workspace.clone());
+                let ws = self.resolve_workspace(ws_arg.as_deref())?;
+                let rt = self.get_or_open_runtime(&ws)?;
+                let limit = p.limit.unwrap_or(200).clamp(1, 2000) as usize;
+                let res = rt.sql(&p.sql, limit)?;
+                serde_json::to_value(res).map_err(|e| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("failed to serialize sql result: {e}"),
+                        "Retry.",
+                    )
+                })
+            }
+            "spectrum" => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
-                format!(
-                    "`{method}` is delivered in Stage {}",
-                    if method == "spectrum" { 3 } else { 2 }
-                ),
-                "Use `emb observe` / `emb act` / `emb ctl` for Stage 1.",
+                "`spectrum` is delivered in Stage 3",
+                "Use `emb observe` / `emb sql` / `emb act` / `emb ctl` for Stage 2.",
             )),
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown IPC method `{other}`"),
-                "Use ping, doctor, observe, act, control, spectrum, or sql.",
+                "Use ping, doctor, observe, act, control, sql, or spectrum.",
             )),
         }
     }

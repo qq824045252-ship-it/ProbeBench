@@ -7,3 +7,12 @@ license.workspace = true
 [dependencies]
 core-model.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+duckdb.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

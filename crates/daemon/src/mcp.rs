@@ -161,11 +161,22 @@ fn call_tool(
             "bench_spectrum is delivered in Stage 3",
             "Use `bench_observe` / `emb observe` for Stage 1 time/log summaries.",
         )),
-        "bench_sql" => Err(BenchError::new(
-            ErrorCode::ProbeBusy,
-            "bench_sql is delivered in Stage 2",
-            "Use `bench_observe` / `bench_act` / `bench_control` for Stage 1.",
-        )),
+        "bench_sql" => {
+            let mut p: crate::rpc::SqlParams = serde_json::from_value(args.clone()).map_err(|e| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("invalid bench_sql arguments: {e}"),
+                    "Pass sql and optional limit/workspace per schema.",
+                )
+            })?;
+            let ws = merge_workspace(p.workspace.take(), default_workspace);
+            let env = RpcEnvelope::new(
+                "sql",
+                ws,
+                serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
+            );
+            response_result(core.handle(env))
+        }
         other => Err(BenchError::new(
             ErrorCode::ProbeBusy,
             format!("unknown tool `{other}`"),

@@ -20,6 +20,10 @@ use pipeline::write_queue::WriteQueue;
 use pipeline::{AuthGuard, GrantLevel};
 use serde::Serialize;
 use serde_json::{json, Value};
+use storage::{
+    spt_dir_for_workspace, ActionLogRow, AnnotationRow, RecordingMode as SptRecordingMode,
+    SptConfig, SptStore,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -195,6 +199,7 @@ struct PortWorker {
     transport: Arc<Mutex<Box<dyn Transport + Send>>>,
     writer: Arc<WriteQueue>,
     ring: Arc<Mutex<RamRing>>,
+    store: Arc<SptStore>,
     state: StateActor,
     decoder: Arc<Mutex<StreamDecoder>>,
     sampler: Arc<Mutex<SamplingTracker>>,
@@ -259,15 +264,17 @@ impl PortWorker {
             let mut payload = cmd.into_bytes();
             payload.push(b'\n');
             let _ = self.writer.enqueue_async(payload.clone());
+            let event = RawEvent {
+                endpoint_id: EndpointId(self.endpoint_id.clone()),
+                ts_ns: now_ns,
+                dir: Direction::Tx,
+                payload,
+                flags: 0,
+            };
             if let Ok(mut ring) = self.ring.lock() {
-                ring.push_event(RawEvent {
-                    endpoint_id: EndpointId(self.endpoint_id.clone()),
-                    ts_ns: now_ns,
-                    dir: Direction::Tx,
-                    payload,
-                    flags: 0,
-                });
+                ring.push_event(event.clone());
             }
+            let _ = self.store.append_event(event);
         }
     }
 
@@ -286,25 +293,49 @@ impl PortWorker {
                 s.record_frame(now_ns);
             }
         }
-        let Ok(mut ring) = self.ring.lock() else {
-            return;
-        };
-        for frame in &chunk.frames {
-            ring.push_samples(&self.endpoint_id, &self.channels, frame, now_ns);
-        }
-        if !chunk.named_values.is_empty() {
-            for (k, v) in &chunk.named_values {
-                ring.push_sample(SamplePoint {
-                    endpoint_id: EndpointId(self.endpoint_id.clone()),
-                    channel_id: k.clone(),
-                    ts_ns: now_ns,
-                    value: *v,
-                    flags: 0,
-                });
+
+        let ep = EndpointId(self.endpoint_id.clone());
+        let mut persisted_samples: Vec<SamplePoint> = Vec::new();
+        {
+            let Ok(mut ring) = self.ring.lock() else {
+                return;
+            };
+            for frame in &chunk.frames {
+                ring.push_samples(&self.endpoint_id, &self.channels, frame, now_ns);
+                for (idx, value) in frame.iter().enumerate() {
+                    let channel_id = self
+                        .channels
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("ch{idx}"));
+                    persisted_samples.push(SamplePoint {
+                        endpoint_id: ep.clone(),
+                        channel_id,
+                        ts_ns: now_ns,
+                        value: *value as f64,
+                        flags: 0,
+                    });
+                }
+            }
+            if !chunk.named_values.is_empty() {
+                for (k, v) in &chunk.named_values {
+                    let sp = SamplePoint {
+                        endpoint_id: ep.clone(),
+                        channel_id: k.clone(),
+                        ts_ns: now_ns,
+                        value: *v,
+                        flags: 0,
+                    };
+                    ring.push_sample(sp.clone());
+                    persisted_samples.push(sp);
+                }
+            }
+            for line in &chunk.lines {
+                ring.push_log(&self.endpoint_id, now_ns, line.clone());
             }
         }
-        for line in &chunk.lines {
-            ring.push_log(&self.endpoint_id, now_ns, line.clone());
+        if !persisted_samples.is_empty() {
+            let _ = self.store.append_samples(&persisted_samples);
         }
     }
 
@@ -363,15 +394,17 @@ impl PortWorker {
                             let now = self.clock.now_ns();
                             let payload = b"\n".to_vec();
                             let _ = self.writer.enqueue_async(payload.clone());
+                            let event = RawEvent {
+                                endpoint_id: EndpointId(self.endpoint_id.clone()),
+                                ts_ns: now,
+                                dir: Direction::Tx,
+                                payload,
+                                flags: 0,
+                            };
                             if let Ok(mut ring) = self.ring.lock() {
-                                ring.push_event(RawEvent {
-                                    endpoint_id: EndpointId(self.endpoint_id.clone()),
-                                    ts_ns: now,
-                                    dir: Direction::Tx,
-                                    payload,
-                                    flags: 0,
-                                });
+                                ring.push_event(event.clone());
                             }
+                            let _ = self.store.append_event(event);
                         }
                         if self.state.actual_state(&self.endpoint_id)
                             != Some(ActualState::SuspendedByFlash)
@@ -423,15 +456,17 @@ impl PortWorker {
                 Ok(n) => {
                     let now = self.clock.now_ns();
                     let bytes = buf[..n].to_vec();
+                    let event = RawEvent {
+                        endpoint_id: EndpointId(self.endpoint_id.clone()),
+                        ts_ns: now,
+                        dir: Direction::Rx,
+                        payload: bytes.clone(),
+                        flags: 0,
+                    };
                     if let Ok(mut ring) = self.ring.lock() {
-                        ring.push_event(RawEvent {
-                            endpoint_id: EndpointId(self.endpoint_id.clone()),
-                            ts_ns: now,
-                            dir: Direction::Rx,
-                            payload: bytes.clone(),
-                            flags: 0,
-                        });
+                        ring.push_event(event.clone());
                     }
+                    let _ = self.store.append_event(event);
                     let chunk = match self.decoder.lock() {
                         Ok(mut d) => d.feed(&bytes, now),
                         Err(_) => continue,
@@ -529,15 +564,17 @@ impl PortWorker {
                             .set_actual_state(&self.endpoint_id, ActualState::Connected);
                     }
                     let now = self.clock.now_ns();
+                    let event = RawEvent {
+                        endpoint_id: EndpointId(self.endpoint_id.clone()),
+                        ts_ns: now,
+                        dir: Direction::Rx,
+                        payload: bytes.clone(),
+                        flags: 0,
+                    };
                     if let Ok(mut ring) = self.ring.lock() {
-                        ring.push_event(RawEvent {
-                            endpoint_id: EndpointId(self.endpoint_id.clone()),
-                            ts_ns: now,
-                            dir: Direction::Rx,
-                            payload: bytes.clone(),
-                            flags: 0,
-                        });
+                        ring.push_event(event.clone());
                     }
+                    let _ = self.store.append_event(event);
                     let chunk = match self.decoder.lock() {
                         Ok(mut d) => d.feed(&bytes, now),
                         Err(_) => continue,
@@ -627,6 +664,7 @@ pub struct WorkspaceRuntime {
     pub state: StateActor,
     auth: Mutex<AuthGuard>,
     ring: Arc<Mutex<RamRing>>,
+    store: Arc<SptStore>,
     ports: Mutex<HashMap<String, Arc<PortRuntime>>>,
     workers: Mutex<Vec<WorkerHandle>>,
     probe_arbiters: Arc<Mutex<HashMap<String, Arc<ProbeArbiter>>>>,
@@ -666,6 +704,64 @@ impl WorkspaceRuntime {
         }
         let cfg = load_workspace_file(&workspace_path)?;
         let retention_ns = (cfg.recording.ram_ring_minutes.max(1) as i64) * 60 * 1_000_000_000;
+        let spt_cfg = SptConfig {
+            mode: match cfg.recording.mode.as_str() {
+                "full" => SptRecordingMode::Full,
+                _ => SptRecordingMode::Ring,
+            },
+            ring_max_minutes: cfg.recording.ring_max_minutes,
+            ring_max_gb: cfg.recording.ring_max_gb,
+            disk_free_floor_gb: cfg.recording.disk_free_floor_gb,
+            ..SptConfig::default()
+        };
+        let store = Arc::new(SptStore::open(
+            spt_dir_for_workspace(&workspace_path),
+            spt_cfg,
+        )?);
+        let started_at_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let session_id = format!(
+            "session-{}-{}",
+            std::process::id(),
+            started_at_ns
+        );
+        store.meta().upsert_session(
+            &session_id,
+            started_at_ns,
+            &cfg.recording.mode,
+            &workspace_path.to_string_lossy(),
+        )?;
+        // Keep act_id unique across daemon restarts so action_log history is
+        // append-only and never overwritten by a fresh `act-1`.
+        let prior_acts = store
+            .meta()
+            .list_action_log()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.act_id.strip_prefix("act-").and_then(|s| s.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0);
+        for dev in &cfg.devices {
+            store.upsert_device(
+                &dev.id,
+                dev.display_alias(),
+                dev.role.as_deref(),
+                dev.note.as_deref(),
+            )?;
+            for port in &dev.ports {
+                let ep = format!("{}.{}", dev.id, port.port_id);
+                let chans: Vec<String> = if !port.watch_symbols.is_empty() {
+                    port.watch_symbols.iter().map(|w| w.name.clone()).collect()
+                } else {
+                    (0..port.channel_count()).map(|i| format!("ch{i}")).collect()
+                };
+                for ch in chans {
+                    store.meta().upsert_channel(&ep, &ch, None)?;
+                }
+            }
+        }
         let rt = Arc::new(Self {
             workspace_path: workspace_path.clone(),
             config: Mutex::new(cfg),
@@ -673,6 +769,7 @@ impl WorkspaceRuntime {
             state: StateActor::new(workspace_path.to_string_lossy().to_string()),
             auth: Mutex::new(AuthGuard::default()),
             ring: Arc::new(Mutex::new(RamRing::new(retention_ns))),
+            store,
             ports: Mutex::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
             probe_arbiters: Arc::new(Mutex::new(HashMap::new())),
@@ -680,7 +777,7 @@ impl WorkspaceRuntime {
             symbols: Mutex::new(HashMap::new()),
             resolved_watches: Mutex::new(HashMap::new()),
             action_log: Mutex::new(Vec::new()),
-            next_act_id: AtomicU64::new(0),
+            next_act_id: AtomicU64::new(prior_acts),
             next_ann_id: AtomicU64::new(0),
             discovery_roots: roots,
             transport_factory: factory,
@@ -772,6 +869,7 @@ impl WorkspaceRuntime {
             transport,
             writer,
             ring: self.ring.clone(),
+            store: self.store.clone(),
             state: self.state.clone(),
             decoder,
             sampler,
@@ -845,7 +943,16 @@ impl WorkspaceRuntime {
                 let _ = join.join();
             }
         }
+        let _ = self.store.flush();
         self.ports.lock().unwrap().clear();
+    }
+
+    pub fn flush_storage(&self) -> Result<storage::FlushStats, BenchError> {
+        self.store.flush()
+    }
+
+    pub fn sql(&self, sql: &str, limit: usize) -> Result<storage::SqlResult, BenchError> {
+        self.store.query_sql(sql, Some(limit))
     }
 
     pub fn register_probe_backend(&self, device_id: &str, backend: Arc<dyn ProbeBackend>) {
@@ -1207,6 +1314,7 @@ impl WorkspaceRuntime {
     ) -> usize {
         let mut count = 0;
         let mut ring = self.ring.lock().unwrap();
+        let mut meta_gaps = Vec::new();
         for port in &dev.ports {
             if matches!(
                 port.kind.as_str(),
@@ -1214,8 +1322,13 @@ impl WorkspaceRuntime {
             ) {
                 let ep = format!("{}.{}", dev.id, port.port_id);
                 ring.add_gap(&ep, start_ns, end_ns, reason);
+                meta_gaps.push(ep);
                 count += 1;
             }
+        }
+        drop(ring);
+        for ep in meta_gaps {
+            let _ = self.store.meta().insert_gap(&ep, start_ns, end_ns, reason);
         }
         count
     }
@@ -1243,15 +1356,17 @@ impl WorkspaceRuntime {
                     let mut payload = cmd.clone().into_bytes();
                     payload.push(b'\n');
                     let _ = p.writer.enqueue_async(payload.clone());
+                    let event = RawEvent {
+                        endpoint_id: EndpointId(p.endpoint_id.clone()),
+                        ts_ns: self.clock.now_ns(),
+                        dir: Direction::Tx,
+                        payload,
+                        flags: 0,
+                    };
                     if let Ok(mut ring) = self.ring.lock() {
-                        ring.push_event(RawEvent {
-                            endpoint_id: EndpointId(p.endpoint_id.clone()),
-                            ts_ns: self.clock.now_ns(),
-                            dir: Direction::Tx,
-                            payload,
-                            flags: 0,
-                        });
+                        ring.push_event(event.clone());
                     }
+                    let _ = self.store.append_event(event);
                 }
                 all_cmds.extend(cmds);
             }
@@ -1465,13 +1580,15 @@ impl WorkspaceRuntime {
                 let payload = params.payload.clone().unwrap_or_default().into_bytes();
                 rt.writer.enqueue(payload.clone())?;
                 let now = self.clock.now_ns();
-                self.ring.lock().unwrap().push_event(RawEvent {
+                let event = RawEvent {
                     endpoint_id: EndpointId(ep.clone()),
                     ts_ns: now,
                     dir: Direction::Tx,
                     payload: payload.clone(),
                     flags: 0,
-                });
+                };
+                self.ring.lock().unwrap().push_event(event.clone());
+                let _ = self.store.append_event(event);
                 port_id_out = Some(p.port_id.clone());
                 extra = json!({"bytes_sent": payload.len(), "endpoint": ep});
             }
@@ -1483,13 +1600,15 @@ impl WorkspaceRuntime {
                 payload.push(b'\n');
                 rt.writer.enqueue(payload.clone())?;
                 let now = self.clock.now_ns();
-                self.ring.lock().unwrap().push_event(RawEvent {
+                let event = RawEvent {
                     endpoint_id: EndpointId(ep.clone()),
                     ts_ns: now,
                     dir: Direction::Tx,
                     payload: payload.clone(),
                     flags: 0,
-                });
+                };
+                self.ring.lock().unwrap().push_event(event.clone());
+                let _ = self.store.append_event(event);
                 std::thread::sleep(Duration::from_millis(30));
                 let recent_logs: Vec<String> = {
                     let ring = self.ring.lock().unwrap();
@@ -1608,6 +1727,7 @@ impl WorkspaceRuntime {
         let mut annotation_processed = false;
         if let Some(ann_id) = &params.ref_annotation_id {
             annotation_processed = self.ring.lock().unwrap().mark_annotation_processed(ann_id);
+            let _ = self.store.mark_annotation_processed(ann_id);
         }
         if annotation_processed {
             if let Some(obj) = after.as_object_mut() {
@@ -1625,7 +1745,19 @@ impl WorkspaceRuntime {
             after_summary: after.to_string(),
             state_rev: self.state.state_rev(),
         };
+        let log_row = ActionLogRow {
+            act_id: record.act_id.clone(),
+            ts_ns: record.ts_ns,
+            device_id: record.device_id.clone(),
+            action: record.action.clone(),
+            params_json: record.params_json.clone(),
+            ref_annotation_id: record.ref_annotation_id.clone(),
+            before_summary: Some(record.before_summary.clone()),
+            after_summary: Some(record.after_summary.clone()),
+            state_rev: record.state_rev as i64,
+        };
         self.action_log.lock().unwrap().push(record);
+        let _ = self.store.insert_action_log(&log_row);
         Ok(ActResult {
             act_id,
             device_id: dev.id,
@@ -1713,6 +1845,7 @@ impl WorkspaceRuntime {
         dev.note = note.clone();
         save_workspace_file(&self.workspace_path, &cfg)?;
         *self.config.lock().unwrap() = cfg;
+        let _ = self.store.meta().update_device_note(&dev_id, note.as_deref());
         self.state.bump();
         Ok(json!({"device_id": dev_id, "note": note}))
     }
@@ -1765,6 +1898,14 @@ impl WorkspaceRuntime {
             end,
             label.clone(),
         );
+        let _ = self.store.insert_annotation(&AnnotationRow {
+            annotation_id: ann.annotation_id.clone(),
+            device_id: ann.device_id.clone(),
+            start_ts_ns: ann.start_ts_ns,
+            end_ts_ns: ann.end_ts_ns,
+            label: ann.label.clone(),
+            processed: ann.processed,
+        });
         self.state.bump();
         Ok(json!({
             "annotation_id": ann.annotation_id,

@@ -312,6 +312,7 @@ impl PortWorker {
         let mut connected = false;
         let mut attempt = 0u32;
         let mut buf = [0u8; 4096];
+        let mut last_connect_error: Option<String> = None;
         let policy = ReconnectPolicy::default();
         while !self.shutdown.load(Ordering::SeqCst) {
             match self.state.admin_intent(&self.endpoint_id) {
@@ -346,6 +347,32 @@ impl PortWorker {
                     Ok(()) => {
                         connected = true;
                         attempt = 0;
+                        if last_connect_error.take().is_some() {
+                            if let Ok(mut ring) = self.ring.lock() {
+                                ring.push_log(
+                                    &self.endpoint_id,
+                                    self.clock.now_ns(),
+                                    "port connected",
+                                );
+                            }
+                        }
+                        if self.microlink.is_some() {
+                            // MicroLink's MicroPython REPL does not emit its `>>>`
+                            // prompt on connect; a bare newline wakes it so the
+                            // preset can auto-init without manual TX.
+                            let now = self.clock.now_ns();
+                            let payload = b"\n".to_vec();
+                            let _ = self.writer.enqueue_async(payload.clone());
+                            if let Ok(mut ring) = self.ring.lock() {
+                                ring.push_event(RawEvent {
+                                    endpoint_id: EndpointId(self.endpoint_id.clone()),
+                                    ts_ns: now,
+                                    dir: Direction::Tx,
+                                    payload,
+                                    flags: 0,
+                                });
+                            }
+                        }
                         if self.state.actual_state(&self.endpoint_id)
                             != Some(ActualState::SuspendedByFlash)
                         {
@@ -353,7 +380,17 @@ impl PortWorker {
                                 .set_actual_state(&self.endpoint_id, ActualState::Connected);
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if last_connect_error.as_deref() != Some(e.detail.as_str()) {
+                            if let Ok(mut ring) = self.ring.lock() {
+                                ring.push_log(
+                                    &self.endpoint_id,
+                                    self.clock.now_ns(),
+                                    format!("WARN: port open failed: {}", e.detail),
+                                );
+                            }
+                            last_connect_error = Some(e.detail.clone());
+                        }
                         self.state
                             .set_actual_state(&self.endpoint_id, ActualState::Offline);
                         let delay = policy.delay(attempt);
@@ -410,7 +447,17 @@ impl PortWorker {
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    if last_connect_error.as_deref() != Some(e.detail.as_str()) {
+                        if let Ok(mut ring) = self.ring.lock() {
+                            ring.push_log(
+                                &self.endpoint_id,
+                                self.clock.now_ns(),
+                                format!("WARN: port read failed: {}", e.detail),
+                            );
+                        }
+                        last_connect_error = Some(e.detail.clone());
+                    }
                     self.disconnect();
                     connected = false;
                     self.state
@@ -424,6 +471,7 @@ impl PortWorker {
     }
 
     fn run_probe(self) {
+        let mut last_error: Option<String> = None;
         while !self.shutdown.load(Ordering::SeqCst) {
             match self.state.admin_intent(&self.endpoint_id) {
                 Some(AdminIntent::PausedByHuman) | Some(AdminIntent::ReleasedToExternal) => {
@@ -473,6 +521,7 @@ impl PortWorker {
             };
             match res {
                 Ok(bytes) if !bytes.is_empty() => {
+                    last_error = None;
                     if self.state.actual_state(&self.endpoint_id)
                         != Some(ActualState::SuspendedByFlash)
                     {
@@ -496,6 +545,7 @@ impl PortWorker {
                     self.process_chunk(chunk, now);
                 }
                 Ok(_) => {
+                    last_error = None;
                     if self.state.actual_state(&self.endpoint_id) != Some(ActualState::Connected)
                         && self.state.actual_state(&self.endpoint_id)
                             != Some(ActualState::SuspendedByFlash)
@@ -505,7 +555,17 @@ impl PortWorker {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                Err(_) => {
+                Err(e) => {
+                    if last_error.as_deref() != Some(e.detail.as_str()) {
+                        if let Ok(mut ring) = self.ring.lock() {
+                            ring.push_log(
+                                &self.endpoint_id,
+                                self.clock.now_ns(),
+                                format!("WARN: probe failed: {}", e.detail),
+                            );
+                        }
+                        last_error = Some(e.detail.clone());
+                    }
                     self.state
                         .set_actual_state(&self.endpoint_id, ActualState::Error);
                     std::thread::sleep(Duration::from_millis(50));
@@ -722,6 +782,11 @@ impl WorkspaceRuntime {
             shutdown: worker_shutdown.clone(),
         };
         let is_probe = port.kind == "rtt_swd";
+        if is_probe {
+            // Register the auto-selected backend before the probe worker starts
+            // looking for it in the shared map.
+            let _ = self.backend_for(&dev.id);
+        }
         let handle = std::thread::Builder::new()
             .name(format!("emb-port-{endpoint_id}"))
             .spawn(move || {
@@ -864,25 +929,34 @@ impl WorkspaceRuntime {
         if let Some(backend) = self.probe_backends.lock().unwrap().get(device_id).cloned() {
             return backend;
         }
-        #[cfg(feature = "probe-rs-backend")]
-        {
-            let chip = self
-                .config
-                .lock()
-                .unwrap()
-                .devices
-                .iter()
-                .find(|d| d.id == device_id)
-                .and_then(|d| d.chip.clone())
-                .unwrap_or_else(|| "auto".to_string());
-            return Arc::new(transport::probe_rs_backend::ProbeRsBackend::new(chip));
-        }
-        #[cfg(not(feature = "probe-rs-backend"))]
-        {
-            Arc::new(UnavailableProbeBackend::new(
-                "probe-rs backend is not available in this build/host (enable feature `probe-rs-backend`)",
-            ))
-        }
+        let backend: Arc<dyn ProbeBackend> = {
+            #[cfg(feature = "probe-rs-backend")]
+            {
+                let chip = self
+                    .config
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .and_then(|d| d.chip.clone())
+                    .unwrap_or_else(|| "auto".to_string());
+                Arc::new(transport::probe_rs_backend::ProbeRsBackend::new(chip))
+            }
+            #[cfg(not(feature = "probe-rs-backend"))]
+            {
+                Arc::new(UnavailableProbeBackend::new(
+                    "probe-rs backend is not available in this build/host (enable feature `probe-rs-backend`)",
+                ))
+            }
+        };
+        // Cache the auto-created backend so `rtt_swd` probe workers see it on
+        // their first iteration and share one session with act/observe.
+        self.probe_backends
+            .lock()
+            .unwrap()
+            .insert(device_id.to_string(), backend.clone());
+        backend
     }
 
     fn port_runtime(&self, endpoint_id: &str) -> Result<Arc<PortRuntime>, BenchError> {

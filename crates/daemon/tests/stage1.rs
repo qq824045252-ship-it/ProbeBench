@@ -303,11 +303,19 @@ watch_symbols = [
     let rt = WorkspaceRuntime::open(ws).unwrap();
     wait_connected(&rt, &["ml.repl"]);
 
+    // On connect the worker should send a bare newline to wake the MicroPython
+    // REPL prompt without requiring manual `emb act tx`.
+    let wake = pty.read_master_until(b"\n", Duration::from_secs(1));
+    assert!(
+        wake.contains(&b'\n'),
+        "microlink_repl should send a wake newline on connect: {wake:?}"
+    );
+
     pty.write_master(b"boot...\r\n>>> ").unwrap();
     let out = pty.read_master_until(b"vofa.send(g_adc_raw,g_curr_q)", Duration::from_secs(2));
     let text = String::from_utf8_lossy(&out);
     assert!(
-        text.contains("RTTView.start") && text.contains("vofa.send(g_adc_raw,g_curr_q)"),
+        text.contains("RTTView.start()") && text.contains("vofa.send(g_adc_raw,g_curr_q)"),
         "microlink init commands missing: {text:?}"
     );
 
@@ -430,7 +438,7 @@ watch_symbols = [
     let cmds = result.after["microlink_reinit_commands"]
         .as_array()
         .unwrap();
-    assert!(cmds.iter().any(|c| c == "RTTView.start"), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c == "RTTView.start()"), "{cmds:?}");
     assert!(
         cmds.iter().any(|c| c == "vofa.send(g_adc_raw,g_curr_q)"),
         "{cmds:?}"
@@ -460,7 +468,7 @@ watch_symbols = [
     let out = pty.read_master_until(b"vofa.send(g_adc_raw,g_curr_q)", Duration::from_secs(2));
     let text = String::from_utf8_lossy(&out);
     assert!(
-        text.contains("RTTView.start") && text.contains("vofa.send(g_adc_raw,g_curr_q)"),
+        text.contains("RTTView.start()") && text.contains("vofa.send(g_adc_raw,g_curr_q)"),
         "microlink reinit after flash missing: {text:?}"
     );
 

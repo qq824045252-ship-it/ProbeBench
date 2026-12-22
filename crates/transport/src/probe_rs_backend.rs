@@ -40,11 +40,13 @@ impl ProbeRsBackend {
     }
 
     fn map_err(action: &str, e: impl std::fmt::Display) -> BenchError {
-        BenchError::new(
-            ErrorCode::ProbeBusy,
-            format!("probe-rs {action} failed: {e}"),
-            "Check SWD wiring, CMSIS-DAP udev rules (`emb doctor`), and the configured chip name.",
-        )
+        let detail = format!("probe-rs {action} failed: {e}");
+        let hint = if detail.contains("Unable to load specification for chip") {
+            "probe-rs could not auto-detect the chip (builtin STM32 targets lack chip_detection); set `chip` explicitly in workspace.toml, e.g. STM32H743ZI."
+        } else {
+            "Check SWD wiring, probe udev rules (`emb doctor`), and the configured chip name."
+        };
+        BenchError::new(ErrorCode::ProbeBusy, detail, hint)
     }
 
     fn selector(chip: &str) -> TargetSelector {

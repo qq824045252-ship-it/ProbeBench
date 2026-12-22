@@ -1,4 +1,4 @@
-//! MicroLink REPL preset (`>>>` prompt -> auto `RTTView.start` / `vofa.send`).
+//! MicroLink REPL preset (`>>>` prompt -> auto `RTTView.start()` / `vofa.send`).
 
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,9 @@ impl MicrolinkReplPreset {
 
     /// Commands to send when the prompt is detected (or after flash recovery).
     pub fn init_commands(&self) -> Vec<String> {
-        let mut cmds = vec!["RTTView.start".to_string()];
+        // MicroPython REPL: evaluate `RTTView.start` alone only returns the
+        // bound method object; call it with `()` to actually start RTTView.
+        let mut cmds = vec!["RTTView.start()".to_string()];
         match self.mode {
             AutoInitMode::RttStart => {}
             AutoInitMode::VofaWatch => {
@@ -154,7 +156,7 @@ mod tests {
         let cmds = preset.feed(b"> ready\r\n");
         assert_eq!(
             cmds,
-            vec!["RTTView.start".to_string(), "vofa.send(g_adc_raw,g_curr_q)".to_string()]
+            vec!["RTTView.start()".to_string(), "vofa.send(g_adc_raw,g_curr_q)".to_string()]
         );
         assert!(preset.initialized());
         assert!(preset.feed(b">>>").is_empty(), "init must only fire once per boot");
@@ -168,7 +170,7 @@ mod tests {
     #[test]
     fn rtt_start_mode_only_sends_rttview() {
         let mut preset = MicrolinkReplPreset::new(Some("rtt_start"), &[]);
-        assert_eq!(preset.feed(b">>>"), vec!["RTTView.start".to_string()]);
+        assert_eq!(preset.feed(b">>>"), vec!["RTTView.start()".to_string()]);
     }
 
     #[test]

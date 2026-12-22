@@ -99,6 +99,24 @@ fn normalize_interface_num(raw: &str) -> Option<String> {
     Some(format!("if{n:02}"))
 }
 
+/// Newer udev/systemd exposes both `...-usb-...` and `...-usbv2-...` aliases in
+/// `/dev/serial/by-path`; directory order is not stable. Prefer the classic
+/// `usb-` spelling (what configs and older kernels use) and break ties
+/// lexicographically so discovery is deterministic.
+fn prefer_link_name(existing: &str, candidate: &str) -> bool {
+    let existing_v2 = existing.contains("-usbv2-");
+    let candidate_v2 = candidate.contains("-usbv2-");
+    match (existing_v2, candidate_v2) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => candidate < existing,
+    }
+}
+
+fn normalize_by_path(value: &str) -> String {
+    value.replace("-usbv2-", "-usb-")
+}
+
 /// Enumerate serial ports under `roots` and aggregate interfaces by USB serial.
 pub fn discover_devices(roots: &DiscoveryRoots) -> Vec<PhysicalDevice> {
     let mut by_id: HashMap<String, String> = HashMap::new();
@@ -117,7 +135,12 @@ pub fn discover_devices(roots: &DiscoveryRoots) -> Vec<PhysicalDevice> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if !tty.is_empty() {
-                out.insert(tty, name);
+                match out.get(&tty) {
+                    Some(existing) if !prefer_link_name(existing, &name) => {}
+                    _ => {
+                        out.insert(tty, name);
+                    }
+                }
             }
         }
     };
@@ -242,17 +265,34 @@ fn find_physical<'a>(devices: &'a [PhysicalDevice], bind: &BindConfig) -> Option
         return None;
     }
     if let Some(bp) = bind.by_path.as_deref() {
+        let wanted = normalize_by_path(bp);
         return devices.iter().find(|d| {
-            d.by_path.as_deref() == Some(bp)
+            d.by_path
+                .as_deref()
+                .map(|candidate| normalize_by_path(candidate) == wanted)
+                .unwrap_or(false)
                 || d.ports.iter().any(|p| {
                     p.by_path
                         .as_deref()
-                        .map(|candidate| candidate == bp || candidate.starts_with(bp))
+                        .map(|candidate| {
+                            let candidate = normalize_by_path(candidate);
+                            candidate == wanted || candidate.starts_with(&wanted)
+                        })
                         .unwrap_or(false)
                 })
         });
     }
     None
+}
+
+/// Check read/write access to a serial device node without opening it, so
+/// probing permissions can never toggle DTR/RTS or reset an attached MCU.
+pub fn check_serial_access(path: &str) -> Result<(), String> {
+    nix::unistd::access(
+        path,
+        nix::unistd::AccessFlags::R_OK | nix::unistd::AccessFlags::W_OK,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Resolve each configured port of `dev` to a concrete `/dev/...` path.
@@ -466,6 +506,63 @@ mod tests {
         cfg.bind.by_path = Some("does-not-exist".into());
         let resolved = resolve_device_port_paths(&roots, &cfg);
         assert_eq!(resolved[0].1.as_ref().unwrap_err().code, ErrorCode::ProbeBusy);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prefers_classic_usb_by_path_and_matches_usbv2_bind() {
+        let root = temp_root("usbv2");
+        make_fake_dual_com(&root);
+        let dev = root.join("dev");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "../../ttyACM0",
+                dev.join("serial/by-path/pci-0000:00:14.0-usbv2-0:1.2:1.0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../ttyACM1",
+                dev.join("serial/by-path/pci-0000:00:14.0-usbv2-0:1.2:1.2"),
+            )
+            .unwrap();
+        }
+        let roots = DiscoveryRoots::new(dev, root.join("sys"));
+        let devices = discover_devices(&roots);
+        let p0 = devices[0]
+            .ports
+            .iter()
+            .find(|p| p.tty_name == "ttyACM0")
+            .unwrap();
+        assert_eq!(
+            p0.by_path.as_deref(),
+            Some("pci-0000:00:14.0-usb-0:1.2:1.0"),
+            "must deterministically prefer classic usb- by-path"
+        );
+        for bp in [
+            "pci-0000:00:14.0-usb-0:1.2:1.0",
+            "pci-0000:00:14.0-usbv2-0:1.2:1.0",
+        ] {
+            let cfg = DeviceConfig {
+                id: "esp32".into(),
+                bind: BindConfig {
+                    by_path: Some(bp.into()),
+                    ..Default::default()
+                },
+                ports: vec![PortConfig {
+                    port_id: "uart".into(),
+                    interface_num: Some("if00".into()),
+                    kind: "uart".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let resolved = resolve_device_port_paths(&roots, &cfg);
+            assert!(
+                resolved[0].1.as_ref().unwrap().ends_with("ttyACM0"),
+                "by_path {bp} should resolve ttyACM0"
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }

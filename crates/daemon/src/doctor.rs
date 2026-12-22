@@ -54,12 +54,18 @@ fn find_udev_rules() -> Option<PathBuf> {
             if !name.ends_with(".rules") {
                 continue;
             }
-            if name.contains("cmsis") || name.contains("daplink") || name.contains("probe") {
+            // Do not match generic filenames like `75-probe_mtd.rules`: only
+            // CMSIS-DAP/DAPLink/EmbeddedBench rules actually grant probe access.
+            if name.contains("cmsis") || name.contains("daplink") || name.contains("embeddedbench") {
                 return Some(path);
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let lower = content.to_ascii_lowercase();
-                if lower.contains("cmsis-dap") || lower.contains("0d28") || lower.contains("c251") {
+                if lower.contains("cmsis-dap")
+                    || lower.contains("daplink")
+                    || lower.contains("0d28")
+                    || lower.contains("c251")
+                {
                     return Some(path);
                 }
             }
@@ -127,7 +133,7 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
             Some(p) => format!("found CMSIS-DAP udev rules: {}", p.display()),
             None => "no CMSIS-DAP/DAPLink udev rule found (non-root probe access may fail)".into(),
         },
-        Some("printf '%s\\n' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0d28\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/99-embeddedbench-daplink.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"),
+        Some("printf '%s\\n' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0d28\", MODE=\"0666\"' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0483\", MODE=\"0666\"' 'SUBSYSTEM==\"tty\", KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0d28\", MODE=\"0666\"' 'SUBSYSTEM==\"tty\", KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0483\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/99-embeddedbench-daplink.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"),
     ));
 
     let duckdb = find_libduckdb();
@@ -168,6 +174,25 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
             "no /dev/ttyACM* or /dev/ttyUSB* devices discovered".into()
         },
         Some("Connect a DAPLink/MicroLink/USB-UART device and re-run `emb doctor`"),
+    ));
+
+    let denied: Vec<String> = devices
+        .iter()
+        .flat_map(|d| d.ports.iter())
+        .filter_map(|p| match transport::discovery::check_serial_access(&p.dev_path) {
+            Ok(()) => None,
+            Err(e) => Some(format!("{} ({e})", p.dev_path)),
+        })
+        .collect();
+    checks.push(check(
+        "serial_access",
+        denied.is_empty(),
+        if denied.is_empty() {
+            format!("current user can read/write all {port_count} discovered serial port(s)")
+        } else {
+            format!("current user cannot read/write: {}", denied.join(", "))
+        },
+        Some("Add a udev rule for tty nodes (`SUBSYSTEM==\"tty\", KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0d28\", MODE=\"0666\"` for CMSIS-DAP/MicroLink, `ATTRS{idVendor}==\"0483\"` for ST-Link), or join `uucp`/`dialout` and re-login, then re-plug the device."),
     ));
 
     if let Some(ws) = workspace {

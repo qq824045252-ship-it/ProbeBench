@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 pub mod backpressure;
 pub mod decode;
+pub mod protocol;
 pub mod ring;
 pub mod sampling;
 pub mod state;

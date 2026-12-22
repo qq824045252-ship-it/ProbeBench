@@ -323,9 +323,14 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                     let ws = default_workspace
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
-                    let env = RpcEnvelope::new("observe", ws, json!({}));
+                    let env = RpcEnvelope::new("live_context", ws, json!({}));
                     let resp = core.handle(env);
-                    let text = serde_json::to_string(&resp).unwrap_or_default();
+                    let value = if resp.ok {
+                        resp.result.unwrap_or(Value::Null)
+                    } else {
+                        json!({"error": resp.error})
+                    };
+                    let text = serde_json::to_string(&value).unwrap_or_default();
                     Ok(json!({
                         "contents": [{
                             "uri": uri,

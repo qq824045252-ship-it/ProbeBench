@@ -758,12 +758,12 @@ fn control_actions_apply_config_update_note_and_annotations() {
         .iter()
         .all(|p| p.endpoint_id.0 != "dev2.uart"));
 
-    // scan and import_vcd behave per Stage 1 contract.
+    // scan works; import_vcd reports a structured error for a missing file.
     let scan = rt.control("scan", None, json!({})).unwrap();
     assert!(scan["devices"].is_array());
     let err = rt.control("import_vcd", None, json!({"path": "x.vcd"})).unwrap_err();
     assert_eq!(err.code, ErrorCode::ProbeBusy);
-    assert!(err.detail.contains("Stage 5"));
+    assert!(err.detail.contains("cannot read"));
 
     // Invalid config is rejected without changing current config.
     let err = rt

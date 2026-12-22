@@ -218,10 +218,15 @@ impl DaemonCore {
                     )
                 })
             }
+            "live_context" => {
+                let ws = self.resolve_workspace(env.workspace.as_deref())?;
+                let rt = self.get_or_open_runtime(&ws)?;
+                Ok(rt.live_context())
+            }
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown IPC method `{other}`"),
-                "Use ping, doctor, observe, act, control, sql, or spectrum.",
+                "Use ping, doctor, observe, act, control, sql, spectrum, or live_context.",
             )),
         }
     }

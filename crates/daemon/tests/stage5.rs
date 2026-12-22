@@ -1,0 +1,525 @@
+use core_model::{ActualState, OBSERVE_MAX_BYTES};
+use daemon::core::DaemonCore;
+use daemon::engine::WorkspaceRuntime;
+use daemon::mcp;
+use daemon::rpc::{ActParams, GrantSpec};
+use serde_json::{json, Value};
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use transport::pty::PtyPair;
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cond()
+}
+
+fn recording_header() -> &'static str {
+    r#"
+[recording]
+mode = "ring"
+ram_ring_minutes = 5
+ring_max_minutes = 30
+ring_max_gb = 4.0
+disk_free_floor_gb = 5.0
+"#
+}
+
+fn uart_device_toml(id: &str, pty: &str) -> String {
+    format!(
+        r#"
+[[device]]
+id = "{id}"
+alias = "Stage5 MCU"
+bind = {{ path = "{pty}" }}
+
+[[device.ports]]
+port_id = "uart"
+kind = "uart"
+baud = 115200
+framing = {{ mode = "line", idle_ms = 5000 }}
+parser = "csv"
+channels = 1
+"#
+    )
+}
+
+fn logic_capture_toml(script: Option<&Path>) -> String {
+    let binary = script
+        .map(|p| format!("binary = \"{}\"\n", p.display()))
+        .unwrap_or_default();
+    format!(
+        r#"
+[logic_capture]
+backend = "sigrok-cli"
+{binary}driver = "fx2lafw"
+sample_rate_hz = 1000000
+channels = "D0=CS,D1=SCLK,D2=MOSI,D3=MISO"
+duration_ms = 40
+"#
+    )
+}
+
+fn wait_connected(rt: &WorkspaceRuntime, endpoints: &[&str]) {
+    let ok = wait_until(Duration::from_secs(3), || {
+        let snap = rt.state_snapshot();
+        endpoints.iter().all(|ep| {
+            snap.ports
+                .iter()
+                .any(|p| p.endpoint_id.0 == *ep && p.actual_state == ActualState::Connected)
+        })
+    });
+    assert!(ok, "endpoints {endpoints:?} did not connect: {:?}", rt.state_snapshot());
+}
+
+/// One SPI word (MOSI/MISO) in VCD form with signals CS/SCLK/MOSI/MISO.
+fn spi_vcd(mosi: u8, miso: u8) -> String {
+    let mut s = String::from(
+        "$timescale 1 ns $end\n\
+         $scope module top $end\n\
+         $var wire 1 ! CS $end\n\
+         $var wire 1 \" SCLK $end\n\
+         $var wire 1 # MOSI $end\n\
+         $var wire 1 $ MISO $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n\
+         #0\n1!\n0\"\n0#\n0$\n",
+    );
+    let mut t = 100i64;
+    s.push_str(&format!("#{t}\n0!\n"));
+    t += 10;
+    for b in (0..8).rev() {
+        let mb = (mosi >> b) & 1;
+        let sb = (miso >> b) & 1;
+        s.push_str(&format!("#{t}\n{mb}#\n{sb}$\n"));
+        t += 10;
+        s.push_str(&format!("#{t}\n1\"\n"));
+        t += 10;
+        s.push_str(&format!("#{t}\n0\"\n"));
+        t += 10;
+    }
+    s.push_str(&format!("#{t}\n1!\n"));
+    s
+}
+
+fn fake_sigrok_script(dir: &Path, fixture_vcd: &Path) -> std::path::PathBuf {
+    let script = dir.join("fake-sigrok-cli");
+    let content = format!(
+        "#!/bin/sh\n\
+         out=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"--output-file\" ]; then\n\
+             shift\n\
+             out=\"$1\"\n\
+           fi\n\
+           shift\n\
+         done\n\
+         if [ -z \"$out\" ]; then\n\
+           echo \"missing --output-file\" >&2\n\
+           exit 2\n\
+         fi\n\
+         cp '{}' \"$out\"\n\
+         exit 0\n",
+        fixture_vcd.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[test]
+fn act_with_logic_captures_imports_decodes_and_observes_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let fixture = dir.path().join("fixture.vcd");
+    std::fs::write(&fixture, spi_vcd(0xA5, 0x5A)).unwrap();
+    let script = fake_sigrok_script(dir.path(), &fixture);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(Some(&script))
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let res = rt
+        .act(ActParams {
+            device_id: "dev".into(),
+            port_id: Some("uart".into()),
+            action: "tx".into(),
+            payload: Some("hi".into()),
+            with_logic: true,
+            grants: vec![GrantSpec {
+                kind: "tx".into(),
+                device_id: "dev".into(),
+            }],
+            ..Default::default()
+        })
+        .expect("act --with-logic");
+    let logic = &res.after["logic"];
+    assert_eq!(logic["backend"], json!("sigrok-cli"), "{logic}");
+    assert!(logic["transitions"].as_u64().unwrap() >= 1);
+    assert_eq!(logic["spi_words"], json!(1), "{logic}");
+    assert!(logic["decoded_frames"].as_u64().unwrap() >= 1);
+    let frames = logic["frames"].as_array().unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["summary"].as_str().unwrap().contains("MOSI=0xA5")),
+        "{frames:?}"
+    );
+    assert!(
+        rt.action_log()
+            .last()
+            .unwrap()
+            .after_summary
+            .contains("spi_words"),
+        "action_log after summary must include logic result"
+    );
+
+    let frames = rt
+        .sql("SELECT protocol, summary FROM protocol_frames", 10)
+        .unwrap();
+    assert!(frames.row_count >= 1, "{frames:?}");
+    assert_eq!(frames.rows[0][0], json!("spi"));
+
+    let summary = rt.observe(None, 10.0);
+    let edges = summary.digital_edges.as_ref().expect("digital edges in observe");
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.signal_name == "CS" && e.transitions >= 2),
+        "{edges:?}"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.signal_name == "SCLK" && e.transitions >= 8),
+        "{edges:?}"
+    );
+    let encoded = serde_json::to_vec(&summary).unwrap();
+    assert!(encoded.len() <= OBSERVE_MAX_BYTES, "{} bytes", encoded.len());
+
+    let spt_segments = dir.path().join("workspace.spt").join("segments");
+    let has_digital = std::fs::read_dir(&spt_segments)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("digital_")
+        });
+    assert!(has_digital, "digital parquet segment missing");
+    rt.shutdown();
+}
+
+#[test]
+fn control_import_vcd_csv_and_duckdb_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let vcd_path = dir.path().join("capture.vcd");
+    std::fs::write(&vcd_path, spi_vcd(0x3C, 0xC3)).unwrap();
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "anchor_ns": 0,
+                "time_offset_ns": 5_000_000,
+                "time_scale": 1.0
+            }),
+        )
+        .expect("import_vcd");
+    assert_eq!(res["imported"], json!(true), "{res}");
+    assert_eq!(res["format"], json!("vcd"));
+    assert_eq!(res["device_id"], json!("dev"));
+    assert_eq!(res["spi_words"], json!(1), "{res}");
+    assert!(res["transitions"].as_u64().unwrap() > 0);
+
+    let res = rt
+        .sql("SELECT count(*) AS n FROM digital", 10)
+        .unwrap();
+    assert!(res.rows[0][0].as_u64().unwrap() > 0);
+    let res = rt
+        .sql(
+            "SELECT aligned_ts_ns FROM v_digital_aligned ORDER BY aligned_ts_ns LIMIT 1",
+            10,
+        )
+        .unwrap();
+    assert_eq!(res.rows[0][0], json!(5_000_000));
+    let res = rt
+        .sql(
+            "SELECT signal_name FROM digital_signal_map ORDER BY bit_index",
+            10,
+        )
+        .unwrap();
+    let names: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["CS", "SCLK", "MOSI", "MISO"]);
+
+    let summary = rt.observe(None, 10.0);
+    let edges = summary.digital_edges.as_ref().expect("edges after import");
+    assert!(edges.iter().any(|e| e.signal_name == "SCLK"), "{edges:?}");
+
+    let csv_path = dir.path().join("capture.csv");
+    std::fs::write(
+        &csv_path,
+        "time_ns,CS,SCLK,MOSI,MISO\n0,1,0,0,0\n100,0,0,0,0\n110,0,1,1,0\n",
+    )
+    .unwrap();
+    let res = rt
+        .control(
+            "import_csv",
+            Some("dev"),
+            json!({"path": csv_path.to_str().unwrap(), "time_offset_ns": 6_000_000}),
+        )
+        .expect("import_csv");
+    assert_eq!(res["imported"], json!(true), "{res}");
+    assert_eq!(res["format"], json!("csv"));
+    assert!(res["transitions"].as_u64().unwrap() >= 1);
+    rt.shutdown();
+}
+
+#[test]
+fn mcp_live_context_includes_edges_actions_and_protocol_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let vcd_path = dir.path().join("capture.vcd");
+    std::fs::write(&vcd_path, spi_vcd(0xA5, 0x5A)).unwrap();
+
+    let core = DaemonCore::new();
+    let ws_path = core
+        .resolve_workspace(Some(ws.to_string_lossy().as_ref()))
+        .unwrap();
+    let rt = core.get_or_open_runtime(&ws_path).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+    rt.control(
+        "import_vcd",
+        Some("dev"),
+        json!({"path": vcd_path.to_str().unwrap()}),
+    )
+    .unwrap();
+    rt.act(ActParams {
+        device_id: "dev".into(),
+        port_id: Some("uart".into()),
+        action: "tx".into(),
+        payload: Some("hi".into()),
+        grants: vec![GrantSpec {
+            kind: "tx".into(),
+            device_id: "dev".into(),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"embeddedbench://live-context"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let mut out = Vec::new();
+    mcp::serve_stdio(
+        Cursor::new(input.into_bytes()),
+        &mut out,
+        core.clone(),
+        Some(ws_path.clone()),
+        vec![],
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let responses: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let live_text = responses[1]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let live: Value = serde_json::from_str(live_text).unwrap();
+    assert!(live["observe"]["devices"].is_array(), "{live}");
+    assert!(live.get("spectral_hints").is_some());
+    assert!(live.get("digital_edges").is_some());
+    let actions = live["action_log"].as_array().unwrap();
+    assert!(!actions.is_empty(), "{live}");
+    assert_eq!(actions.last().unwrap()["action"], json!("tx"));
+    let frames = live["protocol_frames"].as_array().unwrap();
+    assert!(!frames.is_empty(), "{live}");
+    assert_eq!(frames[0]["protocol"], json!("spi"));
+    core.shutdown_all();
+}
+
+fn run_emb(args: &[&str], cwd: &Path, socket: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_emb"))
+        .args(args)
+        .current_dir(cwd)
+        .env("EMB_SOCKET", socket)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_ctl_import_vcd_queries_digital() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let vcd_path = dir.path().join("capture.vcd");
+    std::fs::write(&vcd_path, spi_vcd(0xA5, 0x5A)).unwrap();
+    let socket = dir.path().join("embd.sock");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_embd"))
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || socket.exists()));
+
+    let out = run_emb(
+        &[
+            "ctl",
+            "import-vcd",
+            "--file",
+            vcd_path.to_str().unwrap(),
+            "--device-id",
+            "dev",
+            "--anchor-ns",
+            "0",
+            "--time-offset-ns",
+            "1000000",
+            "--workspace",
+            ws.to_str().unwrap(),
+        ],
+        dir.path(),
+        &socket,
+    );
+    assert!(
+        out.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["imported"], json!(true), "{v}");
+    assert_eq!(v["spi_words"], json!(1));
+
+    let out = run_emb(
+        &["sql", "SELECT count(*) AS n FROM digital", "--workspace", ws.to_str().unwrap()],
+        dir.path(),
+        &socket,
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["rows"][0][0].as_u64().unwrap() > 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn stress_200k_samples_daemon_realtime_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = Arc::new(PtyPair::new().unwrap());
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let n = 200_000usize;
+    let mut payload = String::with_capacity(n * 8);
+    for i in 0..n {
+        payload.push_str(&format!("{}\n", i % 1000));
+    }
+    let pty_writer = pty.clone();
+    let t0 = Instant::now();
+    let writer = std::thread::spawn(move || {
+        let bytes = payload.as_bytes();
+        for chunk in bytes.chunks(4096) {
+            pty_writer.write_master(chunk).unwrap();
+        }
+    });
+    let arrived = wait_until(Duration::from_secs(60), || {
+        rt.sample_count("dev.uart", "ch0") >= n
+    });
+    writer.join().unwrap();
+    let ingest_elapsed = t0.elapsed();
+    assert!(
+        arrived,
+        "only {} samples arrived in {:?}",
+        rt.sample_count("dev.uart", "ch0"),
+        ingest_elapsed
+    );
+    println!(
+        "200k daemon realtime ingest: {:?} ({:.0} samples/s)",
+        ingest_elapsed,
+        n as f64 / ingest_elapsed.as_secs_f64()
+    );
+    assert!(
+        ingest_elapsed < Duration::from_secs(60),
+        "ingest too slow: {ingest_elapsed:?}"
+    );
+
+    rt.flush_storage().expect("flush storage");
+    let res = rt
+        .sql("SELECT count(*) AS n FROM samples", 10)
+        .expect("sql count");
+    assert_eq!(res.rows[0][0], json!(n));
+    let summary = rt.observe(None, 10.0);
+    let encoded = serde_json::to_vec(&summary).unwrap();
+    assert!(encoded.len() <= OBSERVE_MAX_BYTES, "{} bytes", encoded.len());
+    rt.shutdown();
+}

@@ -1,11 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+pub mod digital;
 pub mod duck;
 pub mod hot_tail;
 pub mod meta;
 pub mod parquet_store;
 pub mod spt;
 
+pub use digital::{
+    parse_channel_map, parse_csv_digital, parse_vcd, DigitalImport, DigitalImportStats,
+    DigitalTransition,
+};
 pub use duck::{duckdb_available, query_sql, SqlResult};
 pub use meta::*;
 pub use spt::{spt_dir_for_workspace, FlushStats, SptConfig, SptStore};

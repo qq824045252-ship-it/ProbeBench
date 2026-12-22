@@ -17,8 +17,6 @@ pub struct SamplingTracker {
     dirty_frames: u64,
     reset_dropped: u64,
     jitter_threshold_us: f64,
-    effective_hz: f64,
-    jitter_p95_us: f64,
 }
 
 impl SamplingTracker {
@@ -33,8 +31,6 @@ impl SamplingTracker {
             dirty_frames: 0,
             reset_dropped: 0,
             jitter_threshold_us: HIGH_JITTER_THRESHOLD_US,
-            effective_hz: 0.0,
-            jitter_p95_us: 0.0,
         }
     }
 
@@ -53,21 +49,24 @@ impl SamplingTracker {
     }
 
     pub fn effective_hz(&self) -> f64 {
-        self.effective_hz
+        self.compute_stats().0
     }
 
     pub fn jitter_p95_us(&self) -> f64 {
-        self.jitter_p95_us
+        self.compute_stats().1
     }
 
     /// Effective HIGH_JITTER threshold: at least the configured absolute floor,
     /// but never below 10% of the measured sample period so low-rate streams are
     /// not unfairly suppressed by scheduler wake-up noise.
     pub fn effective_jitter_threshold_us(&self) -> f64 {
-        let rate = if self.effective_hz > 0.0 {
-            self.effective_hz
-        } else {
-            self.nominal_hz.unwrap_or(0.0)
+        let rate = {
+            let effective = self.compute_stats().0;
+            if effective > 0.0 {
+                effective
+            } else {
+                self.nominal_hz.unwrap_or(0.0)
+            }
         };
         let relative = if rate > 0.0 {
             0.1 * 1_000_000.0 / rate
@@ -82,7 +81,6 @@ impl SamplingTracker {
         while self.arrival_ns.len() > self.max_arrivals {
             self.arrival_ns.pop_front();
         }
-        self.recompute();
     }
 
     pub fn record_gap(&mut self) {
@@ -113,20 +111,18 @@ impl SamplingTracker {
             || self.dropped_gaps > 0
     }
 
-    fn recompute(&mut self) {
+    fn compute_stats(&self) -> (f64, f64) {
         if self.arrival_ns.len() < 2 {
-            self.effective_hz = 0.0;
-            self.jitter_p95_us = 0.0;
-            return;
+            return (0.0, 0.0);
         }
         let first = *self.arrival_ns.front().unwrap();
         let last = *self.arrival_ns.back().unwrap();
         let span_ns = (last - first).max(0) as f64;
-        if span_ns > 0.0 {
-            self.effective_hz = (self.arrival_ns.len() - 1) as f64 / (span_ns / 1e9);
+        let effective_hz = if span_ns > 0.0 {
+            (self.arrival_ns.len() - 1) as f64 / (span_ns / 1e9)
         } else {
-            self.effective_hz = 0.0;
-        }
+            0.0
+        };
         let mut intervals: Vec<f64> = self
             .arrival_ns
             .iter()
@@ -143,11 +139,12 @@ impl SamplingTracker {
         let idx = ((devs.len() as f64 * 0.95).ceil() as usize)
             .saturating_sub(1)
             .min(devs.len() - 1);
-        self.jitter_p95_us = devs[idx];
+        (effective_hz, devs[idx])
     }
 
     /// Build the frozen `SamplingQuality` contract with structured warnings.
     pub fn quality(&self) -> SamplingQuality {
+        let (effective_hz, jitter_p95_us) = self.compute_stats();
         let mut warnings = Vec::new();
         if !self.is_uniform {
             warnings.push(QualityWarning {
@@ -157,7 +154,18 @@ impl SamplingTracker {
                         .into(),
             });
         }
-        if self.jitter_p95_us > self.effective_jitter_threshold_us() {
+        let rate_for_threshold = if effective_hz > 0.0 {
+            effective_hz
+        } else {
+            self.nominal_hz.unwrap_or(0.0)
+        };
+        let relative_threshold = if rate_for_threshold > 0.0 {
+            0.1 * 1_000_000.0 / rate_for_threshold
+        } else {
+            0.0
+        };
+        let threshold = self.jitter_threshold_us.max(relative_threshold);
+        if jitter_p95_us > threshold {
             warnings.push(QualityWarning {
                 reason_code: "HIGH_JITTER".into(),
                 suggested_action:
@@ -192,8 +200,8 @@ impl SamplingTracker {
         SamplingQuality {
             is_uniform: self.is_uniform,
             nominal_hz: self.nominal_hz,
-            effective_hz: self.effective_hz,
-            jitter_p95_us: self.jitter_p95_us,
+            effective_hz,
+            jitter_p95_us,
             dropped_gaps: self.dropped_gaps,
             max_allowed_gaps: self.max_allowed_gaps,
             resampled: false,

@@ -1,0 +1,19 @@
+[Unit]
+Description=EmbeddedBench headless daemon (embd)
+Documentation=file://%h/.local/share/embeddedbench/README.md
+After=default.target
+
+[Service]
+Type=simple
+# libduckdb.so installed by scripts/install-headless.sh
+Environment=LD_LIBRARY_PATH=%h/.local/lib/embeddedbench
+RuntimeDirectory=embeddedbench
+RuntimeDirectoryMode=0700
+ExecStart=%h/.local/bin/embd --socket %t/embeddedbench/embd.sock
+# Pin a default workspace if desired:
+# ExecStart=%h/.local/bin/embd --socket %t/embeddedbench/embd.sock --workspace %h/projects/workspace.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

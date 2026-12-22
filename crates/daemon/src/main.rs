@@ -68,7 +68,7 @@ fn main() {
                 return;
             }
             "--version" => {
-                println!("embd 0.1.0 (EmbeddedBench Stage 1)");
+                println!("embd 0.1.0 (EmbeddedBench Stage 5)");
                 return;
             }
             other => {
@@ -134,7 +134,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "EmbeddedBench `embd` headless daemon (Stage 1)\n\
+        "EmbeddedBench `embd` headless daemon (Stage 5)\n\
          \n\
          Usage:\n\
          \x20 embd [--socket PATH] [--workspace PATH]\n\

@@ -241,8 +241,20 @@ impl ObserveSummary {
         }
         self.truncated = true;
 
-        // Pass 0: drop optional spectral hints from the tail before logs/notes.
-        while size(self) > max_bytes {
+        // Pass 0: drop optional digital edges / spectral hints from the tail
+        // before logs/notes.
+        while size(self) > max_bytes && self.digital_edges.is_some() {
+            match self.digital_edges.as_mut() {
+                Some(edges) if !edges.is_empty() => {
+                    edges.pop();
+                }
+                Some(_) => {
+                    self.digital_edges = None;
+                }
+                None => break,
+            }
+        }
+        while size(self) > max_bytes && self.spectral_hints.is_some() {
             match self.spectral_hints.as_mut() {
                 Some(hints) if !hints.is_empty() => {
                     hints.pop();

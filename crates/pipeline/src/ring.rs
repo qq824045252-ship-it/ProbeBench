@@ -29,14 +29,24 @@ pub struct GapEntry {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigitalTransitionRecord {
+    pub device_id: String,
+    pub bank_id: u8,
+    pub ts_ns: i64,
+    pub mask: u64,
+}
+
 pub struct RamRing {
     retention_ns: i64,
     max_points_per_channel: usize,
     max_logs: usize,
     max_events: usize,
+    max_digital: usize,
     series: HashMap<(String, String), VecDeque<SamplePoint>>,
     events: VecDeque<RawEvent>,
     logs: VecDeque<LogEntry>,
+    digital: VecDeque<DigitalTransitionRecord>,
     annotations: Vec<Annotation>,
     gaps: Vec<GapEntry>,
 }
@@ -48,9 +58,11 @@ impl RamRing {
             max_points_per_channel: 200_000,
             max_logs: 4_096,
             max_events: 4_096,
+            max_digital: 65_536,
             series: HashMap::new(),
             events: VecDeque::new(),
             logs: VecDeque::new(),
+            digital: VecDeque::new(),
             annotations: Vec::new(),
             gaps: Vec::new(),
         }
@@ -221,6 +233,37 @@ impl RamRing {
         self.events.iter().cloned().collect()
     }
 
+    pub fn push_digital(&mut self, device_id: &str, bank_id: u8, ts_ns: i64, mask: u64) {
+        self.digital.push_back(DigitalTransitionRecord {
+            device_id: device_id.to_string(),
+            bank_id,
+            ts_ns,
+            mask,
+        });
+        while self.digital.len() > self.max_digital {
+            self.digital.pop_front();
+        }
+    }
+
+    pub fn push_digital_batch(&mut self, device_id: &str, bank_id: u8, rows: &[(i64, u64)]) {
+        for &(ts_ns, mask) in rows {
+            self.push_digital(device_id, bank_id, ts_ns, mask);
+        }
+    }
+
+    pub fn recent_digital(&self, window_ns: i64, now_ns: i64) -> Vec<DigitalTransitionRecord> {
+        let cutoff = now_ns.saturating_sub(window_ns);
+        self.digital
+            .iter()
+            .filter(|d| d.ts_ns >= cutoff)
+            .cloned()
+            .collect()
+    }
+
+    pub fn digital_transitions(&self) -> Vec<DigitalTransitionRecord> {
+        self.digital.iter().cloned().collect()
+    }
+
     pub fn add_annotation(
         &mut self,
         annotation_id: impl Into<String>,
@@ -311,6 +354,13 @@ impl RamRing {
         while let Some(front) = self.events.front() {
             if front.ts_ns < cutoff {
                 self.events.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(front) = self.digital.front() {
+            if front.ts_ns < cutoff {
+                self.digital.pop_front();
             } else {
                 break;
             }

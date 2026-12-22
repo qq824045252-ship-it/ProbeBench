@@ -9,6 +9,8 @@ Built strictly from `docs/EmbeddedBench-Architecture.md` (**v1.0 Frozen Baseline
 - **Stage 1 — Headless AI closed loop (delivered)**: concurrent multi-port capture, dual-COM DAPLink/MicroLink aggregation, MicroLink REPL presets, probe arbitration (R/W exclusive long transactions + optional `probe-rs` backend), ELF symbol resolution & hot reload after flash, VOFA+ JustFloat dirty-frame/reset-window protection + measured `effective_hz`/`jitter_p95_us`, tiered headless session grants, `emb` CLI + `embd` Unix-socket IPC + stdio MCP server, `emb doctor`, `bench_observe`/`bench_act`/`bench_control`, AGENTS.md & `< 1.5 KB` MCP instructions.
 - **Stage 2 — Hybrid storage + DuckDB (delivered)**: `.spt/` session packages with `meta.sqlite` WAL, CRC-framed `hot_tail.bin` with idempotent crash recovery, Zstd Parquet segments, `ring` whole-segment eviction / `full` disk-floor stop, 1 ms MinMax pyramid, automatic `action_log` accounting, and read-only DuckDB `bench_sql` / `emb sql` with metadata injection, Parquet views, `SamplePoint × RawEvent` ASOF JOIN and `LIMIT`/byte truncation.
 - **Stage 3 — High-order spectrum DSP (delivered)**: `rustfft` PSD/STFT, fundamental + harmonic extraction, THD/SNR/SINAD/ENOB, pure-Rust biquad filter comparison, honest `SamplingQuality` gating (jittery/non-uniform streams warn and suppress fake peaks), `bench_spectrum` / `emb spectrum` with mandatory quality, and `spectral_hints` mounted into `bench_observe` under the 1.5 KB budget.
+- **Stage 4 — GPUI cockpit (deferred/skipped)**: GUI is intentionally omitted for this AI-first headless tool; daemon-side human lock, annotations and tiered grants remain available without GPUI.
+- **Stage 5 — Logic analyzer linkage + alignment (software closed loop delivered)**: offline `.vcd`/`.csv` import with anchor/offset/scale alignment and `digital_signal_map`, pure-Rust SPI/I2C/UART protocol decoders, pluggable `LogicCaptureBackend` + `SigrokCliBackend`, `emb act --with-logic`, `digital_edges` in `bench_observe`, `protocol_frames` in DuckDB, `v_digital_aligned` ASOF JOIN, and MCP live-context summaries. Real analyzer smoke test is deferred until hardware arrives.
 
 ## Workspace Crates (DAG)
 
@@ -16,10 +18,10 @@ Built strictly from `docs/EmbeddedBench-Architecture.md` (**v1.0 Frozen Baseline
 | :--- | :--- |
 | `core-model` | Types, `ErrorCode`, `ObserveSummary`, `StateSnapshot`, alignment formula, `workspace.toml` schema, ELF symbol table (`object`) |
 | `transport` | `Transport` trait, serial/`pty` backends, sysfs USB discovery & dual-COM aggregation, MicroLink REPL preset, `ProbeArbiter` R/W mutex, mock probe, feature-gated `probe-rs` backend |
-| `pipeline` | Line/idle framers, KV/CSV/JSON/VOFA+ JustFloat/FireWater/COBS decoders, sampling quality tracker, RAM ring, log folding/anomaly detection, `AuthGuard`, `StateActor`, write queue, backpressure |
+| `pipeline` | Line/idle framers, KV/CSV/JSON/VOFA+ JustFloat/FireWater/COBS decoders, SPI/I2C/UART logic decoders, sampling quality tracker, RAM ring, log folding/anomaly detection, `AuthGuard`, `StateActor`, write queue, backpressure |
 | `dsp` | PSD/STFT, fundamental/harmonics, THD/SNR/SINAD/ENOB, biquad filters, `SamplingQuality` gating and dominant-peak hints |
-| `storage` | `.spt/` package: `meta.sqlite` WAL, CRC-framed `hot_tail.bin`, Parquet segment writers, MinMax pyramid, `ring`/`full` retention, read-only DuckDB query surface |
-| `daemon` | `embd` daemon + `emb` CLI, workspace runtime, IPC, MCP server, `emb doctor`, observe/act/spectrum/sql/control |
+| `storage` | `.spt/` package: `meta.sqlite` WAL, CRC-framed `hot_tail.bin`, Parquet segment writers (samples/events/digital), VCD/CSV digital import + alignment, MinMax pyramid, `ring`/`full` retention, read-only DuckDB query surface |
+| `daemon` | `embd` daemon + `emb` CLI, workspace runtime, IPC, MCP server, `emb doctor`, logic capture backend, observe/act/spectrum/sql/control/live-context |
 | `gpui-app` | Thin shell stub (Stage 4); zero hardware/DB dependencies |
 
 ## Build & Test
@@ -44,16 +46,33 @@ cargo run -p daemon --bin emb -- spectrum --endpoint-id main_mcu.rtt --channel-i
 cargo run -p daemon --bin emb -- sql "SELECT count(*) AS n FROM samples"
 cargo run -p daemon --bin emb -- sql "SELECT act_id, action FROM action_log ORDER BY ts_ns"
 cargo run -p daemon --bin emb -- act --device-id main_mcu --action tx --payload "help\n" --grant-tx=main_mcu
+cargo run -p daemon --bin emb -- act --device-id main_mcu --action tx --payload "help\n" --grant-tx=main_mcu --with-logic
+cargo run -p daemon --bin emb -- ctl import-vcd --file capture.vcd --device-id main_mcu --anchor-ns 0 --time-offset-ns 1000000
+cargo run -p daemon --bin emb -- ctl import-csv --file capture.csv --device-id main_mcu
 cargo run -p daemon --bin emb -- ctl scan
 cargo run -p daemon --bin emb -- doctor --json
 
-# MCP stdio server (5 primitives + embeddedbench://live-context)
+# MCP stdio server (5 primitives + embeddedbench://live-context with hints/edges/action_log)
 cargo run -p daemon --bin embd -- --mcp --workspace ./examples/workspace.toml
 ```
 
 `emb` walks upward from the current directory for the nearest `workspace.toml` and never falls back to a previous project; missing workspace returns structured `WORKSPACE_NOT_FOUND`. Headless writes require explicit `--grant-tx=<dev>` / `--grant-flash=<dev>`; unauthorized `emb act` returns `GRANT_REQUIRED` immediately.
 
+## Deployment (headless)
+
+```bash
+# Builds release binaries, installs emb/embd to ~/.local/bin,
+# libduckdb.so to ~/.local/lib/embeddedbench and the systemd user unit:
+./scripts/install-headless.sh
+systemctl --user daemon-reload
+systemctl --user enable --now embd
+```
+
+`emb`/`embd` dynamically link `libduckdb.so`. `cargo run` sets the loader path automatically; when running installed or `target/release` binaries directly, export `LD_LIBRARY_PATH=$HOME/.local/lib/embeddedbench` (the systemd unit sets this automatically). The daemon listens on `$XDG_RUNTIME_DIR/embeddedbench/embd.sock` by default; override with `--socket` or `EMB_SOCKET`.
+
 ## Notes
 - Heavy dependencies (`probe-rs`) are optional (`probe-rs-backend` feature) so default builds stay fast. `duckdb` uses the crate's default `download-lib` prebuilt runtime (Parquet enabled) — no bundled C++ build is needed. `dsp` uses pure-Rust `rustfft`.
-- `gpui` remains deferred to Stage 4.
+- `gpui` remains an empty stub (GUI skipped).
+- Logic capture works with `[logic_capture] backend = "sigrok-cli"`; set optional `binary = "/path/to/sigrok-cli"` (or a mock/fake CLI) and `duration_ms` for deterministic tests. Offline `.vcd`/`.csv` import and pure-Rust protocol decoding work without any analyzer hardware.
+- Daemon realtime path is stress-tested at 200k samples/s ingest (hot-tail + Parquet + MinMax + SQL query).
 - See `examples/workspace.example.toml` for a starter config covering **STM32L431** (SWD/RTT/VOFA+), **ESP32-S31** (USB-Serial/JTAG), and **WeAct Logic Analyzer V1** (`fx2lafw`).

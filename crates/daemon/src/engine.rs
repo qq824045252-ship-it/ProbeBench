@@ -1036,6 +1036,105 @@ impl WorkspaceRuntime {
         })
     }
 
+    fn ingest_digital_import(
+        &self,
+        import: &storage::DigitalImport,
+        anchor_ns: i64,
+        time_offset_ns: i64,
+        time_scale: f64,
+    ) -> Result<(storage::DigitalImportStats, pipeline::protocol::ProtocolDecode), BenchError> {
+        let stats = self
+            .store
+            .import_digital(import, anchor_ns, time_offset_ns, time_scale)?;
+        let aligned: Vec<(i64, u64)> = import
+            .transitions
+            .iter()
+            .map(|t| {
+                (
+                    align_ts(t.ts_ns, anchor_ns, time_offset_ns, time_scale),
+                    t.mask,
+                )
+            })
+            .collect();
+        {
+            let mut ring = self.ring.lock().unwrap();
+            ring.push_digital_batch(&import.device_id, import.bank_id, &aligned);
+        }
+        let mut bits: HashMap<String, u8> = HashMap::new();
+        for (bit, name) in &import.signals {
+            bits.insert(name.clone(), *bit);
+        }
+        let raw: Vec<(i64, u64)> = import
+            .transitions
+            .iter()
+            .map(|t| (t.ts_ns, t.mask))
+            .collect();
+        let decode = pipeline::protocol::decode_all(&raw, &bits);
+        for frame in &decode.frames {
+            let ts = align_ts(frame.ts_ns, anchor_ns, time_offset_ns, time_scale);
+            let flags = serde_json::to_string(&frame.flags).unwrap_or_else(|_| "[]".into());
+            let _ = self.store.meta().insert_protocol_frame(
+                &import.device_id,
+                &frame.protocol,
+                ts,
+                &frame.summary,
+                &bytes_hex(&frame.bytes),
+                &flags,
+            );
+        }
+        Ok((stats, decode))
+    }
+
+    pub fn live_context(&self) -> Value {
+        let summary = self.observe(None, 10.0);
+        let spectral_hints = summary.spectral_hints.clone();
+        let digital_edges = summary.digital_edges.clone();
+        let action_rows = self.store.meta().list_action_log().unwrap_or_default();
+        let recent_actions: Vec<Value> = action_rows
+            .iter()
+            .rev()
+            .take(10)
+            .map(|r| {
+                json!({
+                    "act_id": r.act_id,
+                    "ts_ns": r.ts_ns,
+                    "device_id": r.device_id,
+                    "action": r.action,
+                    "ref_annotation_id": r.ref_annotation_id,
+                    "state_rev": r.state_rev,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let frames = self
+            .store
+            .meta()
+            .list_protocol_frames(Some(10))
+            .unwrap_or_default();
+        let recent_frames: Vec<Value> = frames
+            .iter()
+            .map(|f| {
+                json!({
+                    "device_id": f.device_id,
+                    "protocol": f.protocol,
+                    "ts_ns": f.ts_ns,
+                    "summary": f.summary,
+                    "bytes_hex": f.bytes_hex,
+                    "flags_json": f.flags_json,
+                })
+            })
+            .collect();
+        json!({
+            "observe": summary,
+            "spectral_hints": spectral_hints,
+            "digital_edges": digital_edges,
+            "action_log": recent_actions,
+            "protocol_frames": recent_frames,
+        })
+    }
+
     pub fn register_probe_backend(&self, device_id: &str, backend: Arc<dyn ProbeBackend>) {
         self.probe_backends
             .lock()
@@ -1351,12 +1450,70 @@ impl WorkspaceRuntime {
         } else {
             Some(spectral_hints)
         };
+        let mut digital_edges: Vec<DigitalEdgeSummary> = Vec::new();
+        let digital_map = self
+            .store
+            .meta()
+            .list_digital_signal_map()
+            .unwrap_or_default();
+        if !digital_map.is_empty() {
+            let recent = ring.recent_digital(window_ns, now_ns);
+            let mut groups: HashMap<(String, u8), Vec<pipeline::ring::DigitalTransitionRecord>> =
+                HashMap::new();
+            for rec in recent {
+                groups
+                    .entry((rec.device_id.clone(), rec.bank_id))
+                    .or_default()
+                    .push(rec);
+            }
+            for ((dev_id, bank_id), recs) in &groups {
+                if recs.len() < 2 {
+                    continue;
+                }
+                for sig in digital_map
+                    .iter()
+                    .filter(|s| s.device_id == *dev_id && s.bank_id == *bank_id as i64)
+                {
+                    let bit = sig.bit_index;
+                    if bit < 0 || bit >= 64 {
+                        continue;
+                    }
+                    let mut prev = (recs[0].mask >> bit) & 1;
+                    let mut transitions = 0u32;
+                    for rec in recs.iter().skip(1) {
+                        let cur = (rec.mask >> bit) & 1;
+                        if cur != prev {
+                            transitions = transitions.saturating_add(1);
+                            prev = cur;
+                        }
+                    }
+                    if transitions > 0 {
+                        digital_edges.push(DigitalEdgeSummary {
+                            endpoint_id: EndpointId(format!("{dev_id}.logic")),
+                            signal_name: sig.signal_name.clone(),
+                            transitions,
+                        });
+                        if digital_edges.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+                if digital_edges.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        let digital_edges = if digital_edges.is_empty() {
+            None
+        } else {
+            Some(digital_edges)
+        };
         let mut summary = ObserveSummary {
             state_rev: snap.state_rev,
             focus_window,
             devices,
             spectral_hints,
-            digital_edges: None,
+            digital_edges,
             truncated: false,
         };
         summary.enforce_budget(OBSERVE_MAX_BYTES);
@@ -1609,13 +1766,6 @@ impl WorkspaceRuntime {
     pub fn act(&self, params: ActParams) -> Result<ActResult, BenchError> {
         let action = params.action.as_str();
         let required = Self::required_grant(action)?;
-        if params.with_logic {
-            return Err(BenchError::new(
-                ErrorCode::ProbeBusy,
-                "`--with-logic` capture is delivered in Stage 5",
-                "Retry without with_logic; VCD/CSV import and LogicCaptureBackend land in Stage 5.",
-            ));
-        }
         let cfg = self.config.lock().unwrap().clone();
         let dev = cfg
             .devices
@@ -1704,6 +1854,62 @@ impl WorkspaceRuntime {
             "act-{}",
             self.next_act_id.fetch_add(1, Ordering::SeqCst) + 1
         );
+        let logic_thread = if params.with_logic {
+            let lc = cfg.logic_capture.clone().ok_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    "`--with-logic` requested but workspace.toml has no [logic_capture] section",
+                    "Add `[logic_capture] backend = \"sigrok-cli\" ...` or omit --with-logic.",
+                )
+            })?;
+            let backend = crate::logic_backend_from_config(&lc);
+            if !backend.is_available() {
+                return Err(BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!(
+                        "logic capture backend `{}` is not available",
+                        backend.backend_name()
+                    ),
+                    "Install sigrok-cli or set `[logic_capture] binary = \"<path>\"`.",
+                ));
+            }
+            let duration_ms = lc.duration_ms.unwrap_or_else(|| match action {
+                "tx" | "repl_exec" => 300,
+                "reset" => 500,
+                "flash" => 5000,
+                _ => 500,
+            });
+            let tmp_dir = self.store.dir().join("logic_tmp");
+            std::fs::create_dir_all(&tmp_dir).map_err(|e| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("cannot create logic capture directory: {e}"),
+                    "Check workspace permissions.",
+                )
+            })?;
+            let vcd_path = tmp_dir.join(format!("{act_id}.vcd"));
+            let backend_name = backend.backend_name().to_string();
+            let capture_start_ns = self.clock.now_ns();
+            let vcd_clone = vcd_path.clone();
+            let handle = std::thread::Builder::new()
+                .name("emb-logic-capture".into())
+                .spawn(move || {
+                    let res = backend.capture_to_vcd(&vcd_clone, duration_ms);
+                    (vcd_clone, res)
+                })
+                .map_err(|e| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("failed to spawn logic capture thread: {e}"),
+                        "Retry.",
+                    )
+                })?;
+            let lead = (duration_ms / 10).clamp(5, 50);
+            std::thread::sleep(Duration::from_millis(lead));
+            Some((lc, backend_name, capture_start_ns, handle))
+        } else {
+            None
+        };
         let mut port_id_out: Option<String> = target_port.as_ref().map(|p| p.port_id.clone());
         let extra: Value;
         match action {
@@ -1858,6 +2064,72 @@ impl WorkspaceRuntime {
                 obj.insert(k, v);
             }
         }
+        if let Some((lc, backend_name, capture_start_ns, handle)) = logic_thread {
+            let logic_json = match handle.join() {
+                Ok((vcd_path, Ok(()))) => match std::fs::read_to_string(&vcd_path) {
+                    Ok(vcd_text) => {
+                        let channel_map = lc
+                            .channels
+                            .as_deref()
+                            .map(storage::parse_channel_map)
+                            .filter(|m| !m.is_empty());
+                        match storage::parse_vcd(&vcd_text, &dev.id, 0, channel_map.as_deref()) {
+                            Ok(import) => match self.ingest_digital_import(
+                                &import,
+                                0,
+                                capture_start_ns,
+                                1.0,
+                            ) {
+                                Ok((stats, decode)) => json!({
+                                    "backend": backend_name,
+                                    "segment_seq": stats.segment_seq,
+                                    "transitions": stats.transitions,
+                                    "signals": import.signals.iter().map(|(b, n)| json!({"bit": b, "name": n})).collect::<Vec<_>>(),
+                                    "spi_words": decode.spi_words,
+                                    "i2c_transactions": decode.i2c_transactions,
+                                    "uart_bytes": decode.uart_bytes,
+                                    "decoded_frames": decode.frames.len(),
+                                    "frames": decode.frames.iter().take(20).map(|f| json!({
+                                        "protocol": f.protocol,
+                                        "ts_ns": align_ts(f.ts_ns, 0, capture_start_ns, 1.0),
+                                        "summary": f.summary,
+                                    })).collect::<Vec<_>>(),
+                                }),
+                                Err(e) => json!({
+                                    "backend": backend_name,
+                                    "error": format!("digital import failed: {}", e.detail),
+                                }),
+                            },
+                            Err(e) => json!({
+                                "backend": backend_name,
+                                "error": format!("VCD parse failed: {}", e.detail),
+                            }),
+                        }
+                    }
+                    Err(e) => json!({
+                        "backend": backend_name,
+                        "error": format!("cannot read capture VCD: {e}"),
+                    }),
+                },
+                Ok((_, Err(e))) => json!({
+                    "backend": backend_name,
+                    "error": e.detail,
+                }),
+                Err(_) => json!({
+                    "backend": backend_name,
+                    "error": "logic capture thread panicked",
+                }),
+            };
+            let _ = std::fs::remove_file(
+                self.store
+                    .dir()
+                    .join("logic_tmp")
+                    .join(format!("{act_id}.vcd")),
+            );
+            if let Some(obj) = after.as_object_mut() {
+                obj.insert("logic".into(), logic_json);
+            }
+        }
         let mut annotation_processed = false;
         if let Some(ann_id) = &params.ref_annotation_id {
             annotation_processed = self.ring.lock().unwrap().mark_annotation_processed(ann_id);
@@ -1929,17 +2201,101 @@ impl WorkspaceRuntime {
             }
             "update_note" => self.control_update_note(device_id, &params),
             "add_annotation" => self.control_add_annotation(device_id, &params),
-            "import_vcd" => Err(BenchError::new(
-                ErrorCode::ProbeBusy,
-                "import_vcd is delivered in Stage 5",
-                "Stage 1 supports scan, apply_config, update_note, add_annotation; VCD/CSV import lands in Stage 5.",
-            )),
+            "import_vcd" => self.control_import_digital(device_id, &params, true),
+            "import_csv" => self.control_import_digital(device_id, &params, false),
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown bench_control action `{other}`"),
-                "Use one of: scan, apply_config, import_vcd, update_note, add_annotation.",
+                "Use one of: scan, apply_config, import_vcd, import_csv, update_note, add_annotation.",
             )),
         }
+    }
+
+    fn control_import_digital(
+        &self,
+        device_id: Option<&str>,
+        params: &Value,
+        is_vcd: bool,
+    ) -> Result<Value, BenchError> {
+        let path_str = params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid_param("import requires `path`"))?;
+        let path = resolve_relative(&self.workspace_path, path_str);
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("cannot read {}: {e}", path.display()),
+                "Check the file path.",
+            )
+        })?;
+        let cfg = self.config.lock().unwrap().clone();
+        let dev_id = device_id
+            .map(|s| s.to_string())
+            .or_else(|| {
+                params
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| {
+                if cfg.devices.len() == 1 {
+                    Some(cfg.devices[0].id.clone())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                invalid_param("import requires device_id when workspace has multiple devices")
+            })?;
+        let bank_id = params.get("bank_id").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let channel_map = params
+            .get("channels")
+            .and_then(|v| v.as_str())
+            .map(storage::parse_channel_map)
+            .or_else(|| {
+                cfg.logic_capture
+                    .as_ref()
+                    .and_then(|lc| lc.channels.as_deref())
+                    .map(storage::parse_channel_map)
+            })
+            .filter(|m| !m.is_empty());
+        let import = if is_vcd {
+            storage::parse_vcd(&text, &dev_id, bank_id, channel_map.as_deref())?
+        } else {
+            storage::parse_csv_digital(&text, &dev_id, bank_id, channel_map.as_deref())?
+        };
+        let anchor_ns = params.get("anchor_ns").and_then(|v| v.as_i64()).unwrap_or(0);
+        let time_offset_ns = params
+            .get("time_offset_ns")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| self.clock.now_ns().saturating_sub(import.end_ts_ns));
+        let time_scale = params
+            .get("time_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let (stats, decode) =
+            self.ingest_digital_import(&import, anchor_ns, time_offset_ns, time_scale)?;
+        let aligned_start = align_ts(import.start_ts_ns, anchor_ns, time_offset_ns, time_scale);
+        let aligned_end = align_ts(import.end_ts_ns, anchor_ns, time_offset_ns, time_scale);
+        Ok(json!({
+            "imported": true,
+            "format": if is_vcd { "vcd" } else { "csv" },
+            "device_id": dev_id,
+            "bank_id": bank_id,
+            "segment_seq": stats.segment_seq,
+            "file_path": stats.file_path,
+            "transitions": stats.transitions,
+            "signals": import.signals.iter().map(|(b, n)| json!({"bit": b, "name": n})).collect::<Vec<_>>(),
+            "start_ts_ns": import.start_ts_ns,
+            "end_ts_ns": import.end_ts_ns,
+            "aligned_start_ts_ns": aligned_start,
+            "aligned_end_ts_ns": aligned_end,
+            "spi_words": decode.spi_words,
+            "i2c_transactions": decode.i2c_transactions,
+            "uart_bytes": decode.uart_bytes,
+            "decoded_frames": decode.frames.len(),
+        }))
     }
 
     fn control_update_note(
@@ -2094,6 +2450,20 @@ impl WorkspaceRuntime {
             "device_count": new_cfg.devices.len(),
         }))
     }
+}
+
+fn align_ts(ts_ns: i64, anchor_ns: i64, time_offset_ns: i64, time_scale: f64) -> i64 {
+    anchor_ns
+        + (((ts_ns - anchor_ns) as f64) * time_scale).round() as i64
+        + time_offset_ns
+}
+
+fn bytes_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 impl Drop for WorkspaceRuntime {

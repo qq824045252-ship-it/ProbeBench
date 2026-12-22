@@ -1,0 +1,486 @@
+//! Stage 5 pure-Rust protocol decoders over digital logic transitions:
+//! SPI, I2C and UART (no C FFI, no external decoder required).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedFrame {
+    pub protocol: String,
+    pub ts_ns: i64,
+    pub summary: String,
+    pub bytes: Vec<u8>,
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProtocolDecode {
+    pub frames: Vec<DecodedFrame>,
+    pub spi_words: usize,
+    pub i2c_transactions: usize,
+    pub uart_bytes: usize,
+}
+
+fn find_bit(bits: &HashMap<String, u8>, candidates: &[&str]) -> Option<u8> {
+    for cand in candidates {
+        for (name, bit) in bits {
+            if name.eq_ignore_ascii_case(cand) {
+                return Some(*bit);
+            }
+        }
+    }
+    // Fall back to suffix matches such as `D0=CS` stored as `CS`, or names like
+    // `SPI_CS` / `UART_TX`.
+    for cand in candidates {
+        for (name, bit) in bits {
+            if name.eq_ignore_ascii_case(cand)
+                || name
+                    .to_ascii_uppercase()
+                    .ends_with(&format!("_{}", cand.to_ascii_uppercase()))
+            {
+                return Some(*bit);
+            }
+        }
+    }
+    None
+}
+
+fn bit_at(mask: u64, bit: u8) -> bool {
+    (mask >> bit) & 1 == 1
+}
+
+/// Decode SPI words. Uses `CS` (active low) if present, otherwise continuous
+/// 8-bit framing on `SCLK` rising edges.
+pub fn decode_spi(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec<DecodedFrame> {
+    let Some(sclk) = find_bit(bits, &["SCLK", "SCK", "CLK"]) else {
+        return Vec::new();
+    };
+    let Some(mosi) = find_bit(bits, &["MOSI", "COPI", "SDI", "DATA"]) else {
+        return Vec::new();
+    };
+    let miso = find_bit(bits, &["MISO", "CIPO", "SDO"]);
+    let cs = find_bit(bits, &["CS", "NSS", "SS"]);
+    if transitions.is_empty() {
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    let mut prev_mask = transitions[0].1;
+    let mut active = cs.is_none();
+    let mut bit_count = 0u32;
+    let mut mosi_val = 0u8;
+    let mut miso_val = 0u8;
+
+    for &(ts, mask) in transitions.iter().skip(1) {
+        let prev_sclk = bit_at(prev_mask, sclk);
+        let new_sclk = bit_at(mask, sclk);
+        if let Some(cs_bit) = cs {
+            let prev_cs = bit_at(prev_mask, cs_bit);
+            let new_cs = bit_at(mask, cs_bit);
+            if prev_cs && !new_cs {
+                active = true;
+                bit_count = 0;
+                mosi_val = 0;
+                miso_val = 0;
+            } else if !prev_cs && new_cs {
+                active = false;
+                bit_count = 0;
+            }
+        }
+        if active && !prev_sclk && new_sclk {
+            mosi_val = (mosi_val << 1) | u8::from(bit_at(mask, mosi));
+            if let Some(mb) = miso {
+                miso_val = (miso_val << 1) | u8::from(bit_at(mask, mb));
+            }
+            bit_count += 1;
+            if bit_count == 8 {
+                frames.push(DecodedFrame {
+                    protocol: "spi".into(),
+                    ts_ns: ts,
+                    summary: format!("SPI MOSI=0x{mosi_val:02X} MISO=0x{miso_val:02X}"),
+                    bytes: vec![mosi_val, miso_val],
+                    flags: Vec::new(),
+                });
+                bit_count = 0;
+                mosi_val = 0;
+                miso_val = 0;
+            }
+        }
+        prev_mask = mask;
+    }
+    frames
+}
+
+/// Decode I2C transactions on `SDA`/`SCL` (7-bit address + R/W, ACK tracking).
+pub fn decode_i2c(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec<DecodedFrame> {
+    let Some(sda) = find_bit(bits, &["SDA", "I2C_SDA"]) else {
+        return Vec::new();
+    };
+    let Some(scl) = find_bit(bits, &["SCL", "I2C_SCL"]) else {
+        return Vec::new();
+    };
+    if transitions.is_empty() {
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    let mut prev_mask = transitions[0].1;
+    let mut in_tx = false;
+    let mut ts_start = 0i64;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut acks: Vec<bool> = Vec::new();
+    let mut cur = 0u8;
+    let mut bit_pos = 0u32;
+
+    let finalize = |frames: &mut Vec<DecodedFrame>,
+                    bytes: &mut Vec<u8>,
+                    acks: &mut Vec<bool>,
+                    ts_start: i64| {
+        if bytes.is_empty() {
+            return;
+        }
+        let addr_byte = bytes[0];
+        let addr = addr_byte >> 1;
+        let read = (addr_byte & 1) == 1;
+        let data: Vec<u8> = bytes[1..].to_vec();
+        let mut flags = Vec::new();
+        if acks.iter().any(|a| !*a) {
+            flags.push("nack".to_string());
+        }
+        let hex: Vec<String> = data.iter().map(|b| format!("{b:02X}")).collect();
+        frames.push(DecodedFrame {
+            protocol: "i2c".into(),
+            ts_ns: ts_start,
+            summary: format!(
+                "I2C 0x{addr:02X} {} [{}]",
+                if read { "R" } else { "W" },
+                hex.join(" ")
+            ),
+            bytes: bytes.clone(),
+            flags,
+        });
+        bytes.clear();
+        acks.clear();
+    };
+
+    for &(ts, mask) in transitions.iter().skip(1) {
+        let prev_sda = bit_at(prev_mask, sda);
+        let new_sda = bit_at(mask, sda);
+        let prev_scl = bit_at(prev_mask, scl);
+        let new_scl = bit_at(mask, scl);
+        // Start: SDA falling while SCL high.
+        if prev_scl && new_scl && prev_sda && !new_sda {
+            if in_tx {
+                finalize(&mut frames, &mut bytes, &mut acks, ts_start);
+            }
+            in_tx = true;
+            ts_start = ts;
+            bit_pos = 0;
+            cur = 0;
+        } else if prev_scl && new_scl && !prev_sda && new_sda {
+            // Stop: SDA rising while SCL high.
+            if in_tx {
+                finalize(&mut frames, &mut bytes, &mut acks, ts_start);
+                in_tx = false;
+            }
+        } else if in_tx && !prev_scl && new_scl {
+            // Sample data on SCL rising edge.
+            if bit_pos < 8 {
+                cur = (cur << 1) | u8::from(new_sda);
+                bit_pos += 1;
+            } else {
+                acks.push(!new_sda);
+                bytes.push(cur);
+                cur = 0;
+                bit_pos = 0;
+            }
+        }
+        prev_mask = mask;
+    }
+    if in_tx {
+        finalize(&mut frames, &mut bytes, &mut acks, ts_start);
+    }
+    frames
+}
+
+fn level_at(segments: &[(i64, bool)], t: i64) -> bool {
+    let mut level = segments.first().map(|s| s.1).unwrap_or(true);
+    for &(ts, l) in segments {
+        if ts <= t {
+            level = l;
+        } else {
+            break;
+        }
+    }
+    level
+}
+
+fn estimate_baud(segments: &[(i64, bool)]) -> u64 {
+    const STANDARD: &[u64] = &[
+        9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
+    ];
+    let mut min_pulse = i64::MAX;
+    for pair in segments.windows(2) {
+        let dt = pair[1].0 - pair[0].0;
+        if dt > 0 && dt < min_pulse {
+            min_pulse = dt;
+        }
+    }
+    if min_pulse == i64::MAX || min_pulse <= 0 {
+        return 115200;
+    }
+    let est = 1_000_000_000.0 / min_pulse as f64;
+    STANDARD
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            ((*a as f64 - est).abs()).partial_cmp(&((*b as f64 - est).abs())).unwrap()
+        })
+        .unwrap_or(115200)
+}
+
+/// Decode UART bytes on the first matching signal (`TX` / `UART_TX` / `RX` /
+/// `UART_RX`), auto-detecting the baud rate from the shortest pulse.
+pub fn decode_uart(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec<DecodedFrame> {
+    let Some(bit) = find_bit(
+        bits,
+        &["TX", "UART_TX", "TXD", "RX", "UART_RX", "RXD", "UART"],
+    ) else {
+        return Vec::new();
+    };
+    if transitions.is_empty() {
+        return Vec::new();
+    }
+    let mut segments: Vec<(i64, bool)> = Vec::new();
+    let mut prev_mask = transitions[0].1;
+    segments.push((transitions[0].0, bit_at(prev_mask, bit)));
+    for &(ts, mask) in transitions.iter().skip(1) {
+        let level = bit_at(mask, bit);
+        if segments.last().map(|s| s.1) != Some(level) {
+            segments.push((ts, level));
+        }
+        prev_mask = mask;
+    }
+    let _ = prev_mask;
+    let baud = estimate_baud(&segments);
+    let bit_ns = 1_000_000_000.0 / baud as f64;
+    let mut frames = Vec::new();
+    let mut next_allowed = i64::MIN;
+    for i in 1..segments.len() {
+        let (start_ts, level) = segments[i];
+        let prev_level = segments[i - 1].1;
+        if prev_level && !level && start_ts >= next_allowed {
+            let sample_bit = |b: u32| -> bool {
+                let t = start_ts + ((1.5 + b as f64) * bit_ns).round() as i64;
+                level_at(&segments, t)
+            };
+            let mut byte = 0u8;
+            for b in 0..8u32 {
+                if sample_bit(b) {
+                    byte |= 1 << b;
+                }
+            }
+            let stop_t = start_ts + (9.5 * bit_ns).round() as i64;
+            if level_at(&segments, stop_t) {
+                frames.push(DecodedFrame {
+                    protocol: "uart".into(),
+                    ts_ns: start_ts,
+                    summary: format!("UART 0x{byte:02X} (baud={baud})"),
+                    bytes: vec![byte],
+                    flags: Vec::new(),
+                });
+                next_allowed = start_ts + (10.0 * bit_ns).round() as i64;
+            }
+        }
+    }
+    frames
+}
+
+/// Run all available protocol decoders and return frames sorted by timestamp.
+pub fn decode_all(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> ProtocolDecode {
+    let mut frames = decode_spi(transitions, bits);
+    let i2c = decode_i2c(transitions, bits);
+    let uart = decode_uart(transitions, bits);
+    let spi_words = frames.len();
+    let i2c_transactions = i2c.len();
+    let uart_bytes = uart.len();
+    frames.extend(i2c);
+    frames.extend(uart);
+    frames.sort_by_key(|f| f.ts_ns);
+    ProtocolDecode {
+        frames,
+        spi_words,
+        i2c_transactions,
+        uart_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(pairs: &[(&str, u8)]) -> HashMap<String, u8> {
+        pairs.iter().map(|(n, b)| (n.to_string(), *b)).collect()
+    }
+
+    fn spi_waveform(words: &[(u8, u8)]) -> Vec<(i64, u64)> {
+        // CS=0, SCLK=1, MOSI=2, MISO=3
+        let mut mask = 0b0001u64;
+        let mut out = vec![(0i64, mask)];
+        let mut t = 100i64;
+        mask &= !(1 << 0);
+        out.push((t, mask));
+        for &(mosi, miso) in words {
+            for b in (0..8).rev() {
+                t += 10;
+                if (mosi >> b) & 1 == 1 {
+                    mask |= 1 << 2;
+                } else {
+                    mask &= !(1 << 2);
+                }
+                if (miso >> b) & 1 == 1 {
+                    mask |= 1 << 3;
+                } else {
+                    mask &= !(1 << 3);
+                }
+                out.push((t, mask));
+                t += 10;
+                mask |= 1 << 1;
+                out.push((t, mask));
+                t += 10;
+                mask &= !(1 << 1);
+                out.push((t, mask));
+            }
+        }
+        t += 10;
+        mask |= 1 << 0;
+        out.push((t, mask));
+        out
+    }
+
+    #[test]
+    fn spi_decodes_words_with_cs_framing() {
+        let wave = spi_waveform(&[(0xA5, 0x5A), (0x3C, 0xC3)]);
+        let frames = decode_spi(&wave, &bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].bytes, vec![0xA5, 0x5A]);
+        assert_eq!(frames[1].bytes, vec![0x3C, 0xC3]);
+        assert!(frames[0].summary.contains("MOSI=0xA5"));
+    }
+
+    fn i2c_waveform(addr7: u8, read: bool, data: &[u8]) -> Vec<(i64, u64)> {
+        // SDA=0, SCL=1
+        let mut mask = 0b11u64;
+        let mut out = vec![(0i64, mask)];
+        let mut t = 100i64;
+        // start: SDA low while SCL high
+        mask &= !1;
+        out.push((t, mask));
+        t += 100;
+        let mut bytes = vec![(addr7 << 1) | u8::from(read)];
+        bytes.extend_from_slice(data);
+        for byte in bytes {
+            for b in (0..8).rev() {
+                mask &= !2;
+                out.push((t, mask));
+                t += 50;
+                if (byte >> b) & 1 == 1 {
+                    mask |= 1;
+                } else {
+                    mask &= !1;
+                }
+                out.push((t, mask));
+                t += 50;
+                mask |= 2;
+                out.push((t, mask));
+                t += 50;
+                mask &= !2;
+                out.push((t, mask));
+                t += 50;
+            }
+            // ack = SDA low
+            mask &= !1;
+            out.push((t, mask));
+            t += 50;
+            mask |= 2;
+            out.push((t, mask));
+            t += 50;
+            mask &= !2;
+            out.push((t, mask));
+            t += 50;
+            mask |= 1;
+            out.push((t, mask));
+            t += 50;
+        }
+        // stop: SCL high then SDA rising while SCL high
+        mask &= !1;
+        out.push((t, mask));
+        t += 50;
+        mask |= 2;
+        out.push((t, mask));
+        t += 50;
+        mask |= 1;
+        out.push((t, mask));
+        out
+    }
+
+    #[test]
+    fn i2c_decodes_address_data_and_ack() {
+        let wave = i2c_waveform(0x50, false, &[0x12, 0x34]);
+        let frames = decode_i2c(&wave, &bits(&[("SDA", 0), ("SCL", 1)]));
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0].bytes, vec![0xA0, 0x12, 0x34]);
+        assert!(frames[0].summary.contains("I2C 0x50 W [12 34]"));
+        assert!(frames[0].flags.is_empty());
+    }
+
+    fn uart_waveform(bytes: &[u8], baud: u64) -> Vec<(i64, u64)> {
+        let bit_ns = (1_000_000_000.0 / baud as f64).round() as i64;
+        let mut level = true;
+        let mut t = 0i64;
+        let mut out = vec![(0i64, 1u64)];
+        t += 2 * bit_ns;
+        for &byte in bytes {
+            level = false;
+            out.push((t, 0));
+            t += bit_ns;
+            for b in 0..8 {
+                let bit = (byte >> b) & 1 == 1;
+                if bit != level {
+                    level = bit;
+                    out.push((t, u64::from(level)));
+                }
+                t += bit_ns;
+            }
+            if !level {
+                level = true;
+                out.push((t, 1));
+            }
+            t += bit_ns;
+        }
+        t += 2 * bit_ns;
+        if !level {
+            out.push((t, 1));
+        }
+        out
+    }
+
+    #[test]
+    fn uart_decodes_bytes_and_auto_baud() {
+        let wave = uart_waveform(&[0x55, 0xA3], 115_200);
+        let frames = decode_uart(&wave, &bits(&[("TX", 0)]));
+        let decoded: Vec<u8> = frames.iter().flat_map(|f| f.bytes.clone()).collect();
+        assert_eq!(decoded, vec![0x55, 0xA3], "{frames:?}");
+        assert!(frames[0].summary.contains("baud=115200"));
+    }
+
+    #[test]
+    fn decode_all_sorts_frames_and_counts_protocols() {
+        let wave = spi_waveform(&[(0x01, 0x02)]);
+        let d = decode_all(
+            &wave,
+            &bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]),
+        );
+        assert_eq!(d.spi_words, 1);
+        assert_eq!(d.frames.len(), 1);
+        assert!(d.frames.windows(2).all(|w| w[0].ts_ns <= w[1].ts_ns));
+    }
+}

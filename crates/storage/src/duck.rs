@@ -205,7 +205,7 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
          CREATE TABLE gaps(id BIGINT, endpoint_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, reason VARCHAR);\n\
          CREATE TABLE action_log(act_id VARCHAR, ts_ns BIGINT, device_id VARCHAR, action VARCHAR, params_json VARCHAR, ref_annotation_id VARCHAR, before_summary VARCHAR, after_summary VARCHAR, state_rev BIGINT);\n\
          CREATE TABLE segment_index(segment_seq BIGINT, kind VARCHAR, file_path VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, byte_size BIGINT);\n\
-         CREATE TABLE minmax_pyramid(endpoint_id VARCHAR, channel_id VARCHAR, bucket_ns BIGINT, min_val DOUBLE, max_val DOUBLE);\n",
+         CREATE TABLE minmax_pyramid(endpoint_id VARCHAR, channel_id VARCHAR, bucket_ns BIGINT, min_val DOUBLE, max_val DOUBLE);\n         CREATE TABLE protocol_frames(id BIGINT, device_id VARCHAR, protocol VARCHAR, ts_ns BIGINT, summary VARCHAR, bytes_hex VARCHAR, flags_json VARCHAR);\n",
     );
 
     for s in meta.list_sessions()? {
@@ -304,6 +304,18 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             m.bucket_ns,
             m.min_val,
             m.max_val
+        ));
+    }
+    for f in meta.list_protocol_frames(None)? {
+        batch.push_str(&format!(
+            "INSERT INTO protocol_frames VALUES({}, {}, {}, {}, {}, {}, {});\n",
+            f.id,
+            q(&f.device_id),
+            q(&f.protocol),
+            f.ts_ns,
+            q(&f.summary),
+            q(&f.bytes_hex),
+            q(&f.flags_json)
         ));
     }
     conn.execute_batch(&batch)

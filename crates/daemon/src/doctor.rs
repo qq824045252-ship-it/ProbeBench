@@ -133,9 +133,9 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
             (Some(a), Some(b)) => format!("found {} and {}", a.display(), b.display()),
             (Some(a), None) => format!("found {}", a.display()),
             (None, Some(b)) => format!("found {}", b.display()),
-            (None, None) => "no external logic analyzer CLI found (sigrok-cli / u3logicanalyzer-cli, Stage 5)".into(),
+            (None, None) => "no external logic analyzer CLI found (sigrok-cli / u3logicanalyzer-cli)".into(),
         },
-        Some("sudo pacman -S sigrok-cli  # optional until Stage 5"),
+        Some("sudo pacman -S sigrok-cli  # optional for logic capture"),
     ));
 
     let roots = transport::discovery::DiscoveryRoots::system();

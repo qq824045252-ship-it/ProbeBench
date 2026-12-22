@@ -39,6 +39,17 @@ pub struct ActionLogRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolFrameRow {
+    pub id: i64,
+    pub device_id: String,
+    pub protocol: String,
+    pub ts_ns: i64,
+    pub summary: String,
+    pub bytes_hex: String,
+    pub flags_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRow {
     pub device_id: String,
     pub alias: String,
@@ -144,6 +155,110 @@ impl MetaDb {
         )
         .map_err(|e| sql_err("upsert_session", e))?;
         Ok(())
+    }
+
+    pub fn ensure_device(&self, device_id: &str) -> Result<(), BenchError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO devices(device_id, alias) VALUES(?1, ?1)",
+            params![device_id],
+        )
+        .map_err(|e| sql_err("ensure_device", e))?;
+        Ok(())
+    }
+
+    pub fn upsert_digital_signal(
+        &self,
+        device_id: &str,
+        bank_id: i64,
+        bit_index: i64,
+        signal_name: &str,
+    ) -> Result<(), BenchError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO digital_signal_map(device_id, bank_id, bit_index, signal_name)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(device_id, bank_id, bit_index) DO UPDATE SET signal_name=excluded.signal_name",
+            params![device_id, bank_id, bit_index, signal_name],
+        )
+        .map_err(|e| sql_err("upsert_digital_signal", e))?;
+        Ok(())
+    }
+
+    pub fn insert_protocol_frame(
+        &self,
+        device_id: &str,
+        protocol: &str,
+        ts_ns: i64,
+        summary: &str,
+        bytes_hex: &str,
+        flags_json: &str,
+    ) -> Result<i64, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO protocol_frames(device_id, protocol, ts_ns, summary, bytes_hex, flags_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![device_id, protocol, ts_ns, summary, bytes_hex, flags_json],
+        )
+        .map_err(|e| sql_err("insert_protocol_frame", e))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_protocol_frames(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<ProtocolFrameRow>, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(n) = limit {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, device_id, protocol, ts_ns, summary, bytes_hex, flags_json
+                     FROM protocol_frames ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(|e| sql_err("list_protocol_frames prepare", e))?;
+            let rows = stmt
+                .query_map(params![n as i64], |row| {
+                    Ok(ProtocolFrameRow {
+                        id: row.get(0)?,
+                        device_id: row.get(1)?,
+                        protocol: row.get(2)?,
+                        ts_ns: row.get(3)?,
+                        summary: row.get(4)?,
+                        bytes_hex: row.get(5)?,
+                        flags_json: row.get(6)?,
+                    })
+                })
+                .map_err(|e| sql_err("list_protocol_frames query", e))?;
+            for r in rows {
+                out.push(r.map_err(|e| sql_err("list_protocol_frames row", e))?);
+            }
+            out.reverse();
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, device_id, protocol, ts_ns, summary, bytes_hex, flags_json
+                     FROM protocol_frames ORDER BY id ASC",
+                )
+                .map_err(|e| sql_err("list_protocol_frames prepare", e))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(ProtocolFrameRow {
+                        id: row.get(0)?,
+                        device_id: row.get(1)?,
+                        protocol: row.get(2)?,
+                        ts_ns: row.get(3)?,
+                        summary: row.get(4)?,
+                        bytes_hex: row.get(5)?,
+                        flags_json: row.get(6)?,
+                    })
+                })
+                .map_err(|e| sql_err("list_protocol_frames query", e))?;
+            for r in rows {
+                out.push(r.map_err(|e| sql_err("list_protocol_frames row", e))?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn upsert_device(

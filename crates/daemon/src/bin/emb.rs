@@ -126,7 +126,7 @@ fn run() -> CliResult {
             Ok(ExitCode::SUCCESS)
         }
         "--version" | "version" => {
-            println!("emb 0.1.0 (EmbeddedBench Stage 3)");
+            println!("emb 0.1.0 (EmbeddedBench Stage 5)");
             Ok(ExitCode::SUCCESS)
         }
         "observe" => cmd_observe(rest),
@@ -378,7 +378,7 @@ fn cmd_act(args: &[String]) -> CliResult {
 fn cmd_ctl(args: &[String]) -> CliResult {
     if args.is_empty() {
         return Err(usage_error(
-            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd",
+            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd|import-csv",
         ));
     }
     let sub = args[0].as_str();
@@ -392,6 +392,10 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let mut label = None;
     let mut start_ts = None;
     let mut end_ts = None;
+    let mut bank_id = None;
+    let mut anchor_ns = None;
+    let mut time_offset_ns = None;
+    let mut time_scale = None;
     let mut i = 0;
     while i < rest.len() {
         let (key, inline) = split_flag(&rest[i]);
@@ -415,6 +419,34 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                     next_value(rest, &mut i, inline)?
                         .parse::<i64>()
                         .map_err(|_| usage_error("--end-ts must be integer ns"))?,
+                )
+            }
+            "--bank-id" => {
+                bank_id = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<u8>()
+                        .map_err(|_| usage_error("--bank-id must be 0..255"))?,
+                )
+            }
+            "--anchor-ns" => {
+                anchor_ns = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--anchor-ns must be integer ns"))?,
+                )
+            }
+            "--time-offset-ns" => {
+                time_offset_ns = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--time-offset-ns must be integer ns"))?,
+                )
+            }
+            "--time-scale" => {
+                time_scale = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<f64>()
+                        .map_err(|_| usage_error("--time-scale must be a number"))?,
                 )
             }
             other => return Err(usage_error(&format!("unknown ctl flag `{other}`"))),
@@ -454,9 +486,30 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                 true,
             )
         }
-        "import-vcd" => {
-            let f = file.ok_or_else(|| usage_error("import-vcd requires --file <path.vcd>"))?;
-            ("import_vcd", json!({"path": f}), true)
+        "import-vcd" | "import-csv" => {
+            let f = file.ok_or_else(|| usage_error(&format!("{sub} requires --file <path>")))?;
+            let mut p = json!({"path": f});
+            if let Some(b) = bank_id {
+                p["bank_id"] = json!(b);
+            }
+            if let Some(a) = anchor_ns {
+                p["anchor_ns"] = json!(a);
+            }
+            if let Some(o) = time_offset_ns {
+                p["time_offset_ns"] = json!(o);
+            }
+            if let Some(s) = time_scale {
+                p["time_scale"] = json!(s);
+            }
+            (
+                if sub == "import-vcd" {
+                    "import_vcd"
+                } else {
+                    "import_csv"
+                },
+                p,
+                true,
+            )
         }
         other => return Err(usage_error(&format!("unknown ctl action `{other}`"))),
     };
@@ -582,7 +635,7 @@ fn cmd_mcp(args: &[String]) -> CliResult {
 
 fn print_help() {
     println!(
-        "EmbeddedBench `emb` CLI (Stage 3)\n\
+        "EmbeddedBench `emb` CLI (Stage 5)\n\
          \n\
          Usage:\n\
          \x20 emb observe [--focus <device|annotation>] [--window-sec N] [--workspace PATH]\n\
@@ -594,7 +647,9 @@ fn print_help() {
          \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\
          \x20         [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\
          \x20 emb ctl scan | apply-config --file FILE | update-note --device-id D --note TEXT |\n\
-         \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D] | import-vcd --file F\n\
+         \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D]\n\
+         \x20         import-vcd --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
+         \x20         import-csv --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
          \x20 emb doctor [--json] [--workspace PATH]\n\
          \x20 emb mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
          \n\

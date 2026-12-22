@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 core-model.workspace = true
 transport.workspace = true
+serde.workspace = true

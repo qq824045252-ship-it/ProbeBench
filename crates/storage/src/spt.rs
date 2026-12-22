@@ -173,6 +173,13 @@ impl SptStore {
         &self.config
     }
 
+    pub(crate) fn alloc_segment_seq(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        seq
+    }
+
     pub fn append_samples(&self, samples: &[SamplePoint]) -> Result<(), BenchError> {
         if samples.is_empty() {
             return Ok(());

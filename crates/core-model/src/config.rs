@@ -156,6 +156,12 @@ pub struct LogicCaptureConfig {
     pub sample_rate_hz: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<String>,
+    /// Optional external CLI binary override (defaults to `sigrok-cli` on PATH).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    /// Optional capture window in milliseconds for `--with-logic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl WorkspaceConfig {

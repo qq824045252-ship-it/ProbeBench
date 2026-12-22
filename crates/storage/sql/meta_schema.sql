@@ -81,3 +81,14 @@ CREATE TABLE IF NOT EXISTS action_log (
     after_summary       TEXT,
     state_rev           INTEGER NOT NULL
 );
+
+-- Stage 5 decoded logic analyzer protocol frames.
+CREATE TABLE IF NOT EXISTS protocol_frames (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id       TEXT NOT NULL,
+    protocol        TEXT NOT NULL,
+    ts_ns           INTEGER NOT NULL,
+    summary         TEXT NOT NULL,
+    bytes_hex       TEXT NOT NULL,
+    flags_json      TEXT NOT NULL
+);

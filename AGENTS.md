@@ -7,3 +7,4 @@ Before modifying firmware or guessing hardware state:
 4. For multi-turn hypotheses, inspect `action_log` via `emb sql` before repeating an experiment.
 5. If `emb` returns `WORKSPACE_NOT_FOUND`, ask for or pass `--workspace <path>`; never assume a previous project.
 6. `emb` walks upward from cwd for the nearest `workspace.toml` and never silently falls back to a previously active project. Run `emb doctor` if ports or probes are missing.
+7. Headless human overrides: `emb ctl lock|unlock` and `emb ctl pause --device-id D [--port-id P]` / `resume ...`. Never retry `LOCKED_BY_HUMAN` or `PAUSED_BY_HUMAN`; ask the human to unlock/resume.

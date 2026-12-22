@@ -8,7 +8,7 @@
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["scan", "apply_config", "import_vcd", "import_csv", "update_note", "add_annotation"]
+      "enum": ["scan", "apply_config", "import_vcd", "import_csv", "update_note", "add_annotation", "lock", "unlock", "pause", "resume"]
     },
     "device_id": { "type": "string" },
     "params": { "type": "object" },

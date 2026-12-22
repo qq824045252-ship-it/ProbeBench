@@ -116,33 +116,10 @@ fn validate_read_only_sql(sql: &str) -> Result<String, BenchError> {
             "Use SELECT or WITH; bench_sql never mutates storage.",
         ));
     }
-    for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if matches!(
-            token,
-            "INSERT"
-                | "UPDATE"
-                | "DELETE"
-                | "DROP"
-                | "CREATE"
-                | "ALTER"
-                | "REPLACE"
-                | "COPY"
-                | "ATTACH"
-                | "DETACH"
-                | "PRAGMA"
-                | "CALL"
-                | "INSTALL"
-                | "LOAD"
-                | "EXPORT"
-                | "IMPORT"
-        ) {
-            return Err(BenchError::new(
-                ErrorCode::ProbeBusy,
-                format!("write/DDL keyword `{token}` is not allowed in bench_sql"),
-                "bench_sql only accepts read-only SELECT/WITH queries.",
-            ));
-        }
-    }
+    // No broad keyword blacklist: column/alias names like `update` are valid
+    // identifiers. External access is sandboxed at the DuckDB engine level in
+    // `query_sql` (allow only .spt/segments, disable external access and lock
+    // configuration), so ATTACH/COPY/INSTALL/LOAD cannot touch the filesystem.
     Ok(no_trailing.to_string())
 }
 
@@ -410,14 +387,26 @@ pub fn query_sql(
     let limit = limit.clamp(1, SQL_MAX_LIMIT);
     let started = Instant::now();
 
+    let spt_dir = std::fs::canonicalize(spt_dir).unwrap_or_else(|_| spt_dir.to_path_buf());
+    let segments_dir = spt_dir.join("segments");
+
     let conn = Connection::open_in_memory().map_err(|e| sql_err("open duckdb", e))?;
+    // Engine-level sandbox: only the .spt/segments directory may be read, no
+    // external access/INSTALL/LOAD, and settings are locked before user SQL.
     conn.execute_batch(&format!(
-        "SET file_search_path = {};",
-        q(&spt_dir.to_string_lossy())
+        "SET file_search_path = {};\n\
+         SET allowed_directories = [{}];\n\
+         SET enable_external_access = false;\n\
+         SET autoinstall_known_extensions = false;\n\
+         SET autoload_known_extensions = false;",
+        q(&spt_dir.to_string_lossy()),
+        q(&segments_dir.to_string_lossy())
     ))
-    .map_err(|e| sql_err("file_search_path", e))?;
+    .map_err(|e| sql_err("sandbox config", e))?;
     create_metadata_tables(&conn, meta)?;
-    create_parquet_views(&conn, meta, spt_dir)?;
+    create_parquet_views(&conn, meta, &spt_dir)?;
+    conn.execute_batch("SET lock_configuration = true;")
+        .map_err(|e| sql_err("lock configuration", e))?;
 
     let mut stmt = conn.prepare(&sql).map_err(|e| sql_err("prepare", e))?;
     let mut rows_out: Vec<Vec<Value>> = Vec::new();

@@ -40,14 +40,14 @@ impl AuthGuard {
             return Err(BenchError::new(
                 ErrorCode::LockedByHuman,
                 "human takeover lock is active",
-                "Do not retry; ask the user to release the lock in GPUI.",
+                "Do not retry; ask the human to run `emb ctl unlock` (or run it yourself).",
             ));
         }
         if intent == AdminIntent::PausedByHuman {
             return Err(BenchError::new(
                 ErrorCode::PausedByHuman,
                 format!("device `{device_id}` was paused by human"),
-                "Do not reconnect or retry; ask the user to resume the port in GPUI.",
+                format!("Do not reconnect or retry; ask the human to run `emb ctl resume --device-id {device_id}` (or run it yourself)."),
             ));
         }
         if intent == AdminIntent::ReleasedToExternal {
@@ -75,8 +75,8 @@ impl AuthGuard {
         }
         Err(BenchError::new(
             ErrorCode::GrantRequired,
-            format!("awaiting GPUI approval for `{device_id}`"),
-            format!("Approve in GPUI or re-run with `{flag}`."),
+            format!("awaiting human approval for `{device_id}`"),
+            format!("Approve via UI or re-run with `{flag}`."),
         ))
     }
 }

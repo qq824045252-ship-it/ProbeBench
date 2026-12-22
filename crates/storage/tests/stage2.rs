@@ -66,8 +66,8 @@ fn flush_writes_parquet_index_minmax_and_duckdb_queries() {
     assert_eq!(res.columns, vec!["c"]);
     assert_eq!(res.rows[0][0], serde_json::json!(50));
 
-    // DuckDB read_parquet works on the sealed segment, including relative
-    // paths rooted at the `.spt/` directory via file_search_path.
+    // DuckDB read_parquet works on sealed segments inside the allowed
+    // `.spt/segments/` directory (both single-file and absolute wildcard).
     let sample_path = store.dir().join(
         segments
             .iter()
@@ -88,11 +88,51 @@ fn flush_writes_parquet_index_minmax_and_duckdb_queries() {
     assert_eq!(res.rows[0][0], serde_json::json!(50));
     let res = store
         .query_sql(
-            "SELECT count(*) FROM read_parquet('segments/samples_*.parquet')",
+            &format!(
+                "SELECT count(*) FROM read_parquet('{}')",
+                store.dir().join("segments/samples_*.parquet").display()
+            ),
             Some(10),
         )
         .unwrap();
     assert_eq!(res.rows[0][0], serde_json::json!(50));
+
+    // The DuckDB sandbox blocks external paths and relative raw file access;
+    // queries must go through the injected views or absolute allowed paths.
+    let err = store
+        .query_sql(
+            "SELECT count(*) FROM read_parquet('segments/samples_*.parquet')",
+            Some(10),
+        )
+        .unwrap_err();
+    assert!(err.detail.contains("Permission Error"), "{}", err.detail);
+    let err = store
+        .query_sql("SELECT * FROM read_parquet('/etc/hosts')", Some(10))
+        .unwrap_err();
+    assert!(err.detail.contains("Permission Error"), "{}", err.detail);
+
+    // Column/alias names that look like SQL keywords are valid identifiers, and
+    // engine-level sandboxing (not a keyword blacklist) blocks writes.
+    let res = store
+        .query_sql("SELECT 1 AS update", Some(10))
+        .unwrap();
+    assert_eq!(res.rows[0][0], serde_json::json!(1));
+    let res = store
+        .query_sql("SELECT current_setting('enable_external_access') AS v", Some(10))
+        .unwrap();
+    assert_eq!(res.rows[0][0], serde_json::json!(false));
+    let err = store
+        .query_sql("COPY (SELECT 1) TO '/tmp/embeddedbench_should_not_exist'", Some(10))
+        .unwrap_err();
+    assert!(err.detail.contains("only read-only queries"), "{}", err.detail);
+    let err = store
+        .query_sql("ATTACH DATABASE '/tmp/x.db' AS x", Some(10))
+        .unwrap_err();
+    assert!(err.detail.contains("only read-only queries"), "{}", err.detail);
+    let err = store
+        .query_sql("SELECT 1; DROP TABLE samples", Some(10))
+        .unwrap_err();
+    assert!(err.detail.contains("multiple SQL statements"), "{}", err.detail);
 
     // ASOF JOIN SamplePoint x RawEvent.
     let res = store

@@ -378,7 +378,7 @@ fn cmd_act(args: &[String]) -> CliResult {
 fn cmd_ctl(args: &[String]) -> CliResult {
     if args.is_empty() {
         return Err(usage_error(
-            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd|import-csv",
+            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd|import-csv|lock|unlock|pause|resume",
         ));
     }
     let sub = args[0].as_str();
@@ -386,6 +386,7 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let mut workspace = None;
     let mut socket = None;
     let mut device_id = None;
+    let mut port_id = None;
     let mut file = None;
     let mut toml_str = None;
     let mut note = None;
@@ -403,6 +404,7 @@ fn cmd_ctl(args: &[String]) -> CliResult {
             "--workspace" => workspace = Some(next_value(rest, &mut i, inline)?),
             "--socket" => socket = Some(next_value(rest, &mut i, inline)?),
             "--device-id" => device_id = Some(next_value(rest, &mut i, inline)?),
+            "--port-id" => port_id = Some(next_value(rest, &mut i, inline)?),
             "--file" => file = Some(next_value(rest, &mut i, inline)?),
             "--toml" => toml_str = Some(next_value(rest, &mut i, inline)?),
             "--note" => note = Some(next_value(rest, &mut i, inline)?),
@@ -456,6 +458,22 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
     let (action, params, ws_required) = match sub {
         "scan" => ("scan", json!({}), false),
+        "lock" => ("lock", json!({}), true),
+        "unlock" => ("unlock", json!({}), true),
+        "pause" | "resume" => {
+            if device_id.is_none() {
+                return Err(usage_error(&format!("{sub} requires --device-id <id>")));
+            }
+            let mut p = json!({});
+            if let Some(pid) = port_id.clone() {
+                p["port_id"] = json!(pid);
+            }
+            (
+                if sub == "pause" { "pause" } else { "resume" },
+                p,
+                true,
+            )
+        }
         "apply-config" => {
             let content = if let Some(t) = toml_str {
                 t
@@ -650,6 +668,7 @@ fn print_help() {
          \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D]\n\
          \x20         import-vcd --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
          \x20         import-csv --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
+         \x20         lock | unlock | pause --device-id D [--port-id P] | resume --device-id D [--port-id P]\n\
          \x20 emb doctor [--json] [--workspace PATH]\n\
          \x20 emb mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
          \n\

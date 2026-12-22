@@ -38,8 +38,11 @@ Installed:
   $LIB_DIR/libduckdb.so
   $UNIT_DIR/embd.service
 
-For direct CLI use, add to your shell profile (cargo run handles this automatically):
+The installed binaries carry rpath \$ORIGIN/../lib/embeddedbench, so direct use works
+without LD_LIBRARY_PATH. Add to your shell profile:
   export PATH="$BIN_DIR:\$PATH"
+For source-tree binaries, use `cargo run` (it sets the loader path automatically), or
+when running target/debug directly export:
   export LD_LIBRARY_PATH="$LIB_DIR\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 
 Enable and start the daemon:
@@ -47,6 +50,9 @@ Enable and start the daemon:
   systemctl --user enable --now embd
 
 The daemon listens on \$XDG_RUNTIME_DIR/embeddedbench/embd.sock by default
-(override with --socket or EMB_SOCKET). Pin a workspace with:
+(override with --socket or EMB_SOCKET). Headless human controls:
+  emb ctl lock | unlock
+  emb ctl pause --device-id D [--port-id P] | resume --device-id D [--port-id P]
+Pin a workspace with:
   systemctl --user edit embd
 EOF

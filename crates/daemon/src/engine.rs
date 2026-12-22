@@ -2203,12 +2203,102 @@ impl WorkspaceRuntime {
             "add_annotation" => self.control_add_annotation(device_id, &params),
             "import_vcd" => self.control_import_digital(device_id, &params, true),
             "import_csv" => self.control_import_digital(device_id, &params, false),
+            "lock" => {
+                self.set_human_lock(true);
+                Ok(json!({
+                    "human_lock": true,
+                    "state_rev": self.state.state_rev(),
+                    "detail": "AI write primitives now return LOCKED_BY_HUMAN",
+                }))
+            }
+            "unlock" => {
+                self.set_human_lock(false);
+                Ok(json!({
+                    "human_lock": false,
+                    "state_rev": self.state.state_rev(),
+                    "detail": "human lock released",
+                }))
+            }
+            "pause" => self.control_set_intent(device_id, &params, "pause", AdminIntent::PausedByHuman),
+            "resume" => self.control_set_intent(device_id, &params, "resume", AdminIntent::Auto),
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown bench_control action `{other}`"),
-                "Use one of: scan, apply_config, import_vcd, import_csv, update_note, add_annotation.",
+                "Use one of: scan, apply_config, import_vcd, import_csv, update_note, add_annotation, lock, unlock, pause, resume.",
             )),
         }
+    }
+
+    fn control_set_intent(
+        &self,
+        device_id: Option<&str>,
+        params: &Value,
+        action: &str,
+        intent: AdminIntent,
+    ) -> Result<Value, BenchError> {
+        let dev_id = device_id.ok_or_else(|| {
+            invalid_param(&format!("{action} requires device_id (and optional port_id)"))
+        })?;
+        let cfg = self.config.lock().unwrap().clone();
+        let dev = cfg.devices.iter().find(|d| d.id == dev_id).ok_or_else(|| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("unknown device `{dev_id}`"),
+                "Check device ids in workspace.toml.",
+            )
+        })?;
+        let port_id = params.get("port_id").and_then(|v| v.as_str());
+        let endpoints: Vec<String> = match port_id {
+            Some(pid) => {
+                if !dev.ports.iter().any(|p| p.port_id == pid) {
+                    return Err(BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("unknown port `{pid}` on device `{dev_id}`"),
+                        "Check port_id in workspace.toml.",
+                    ));
+                }
+                vec![format!("{dev_id}.{pid}")]
+            }
+            None => dev
+                .ports
+                .iter()
+                .map(|p| format!("{}.{}", dev_id, p.port_id))
+                .collect(),
+        };
+        if endpoints.is_empty() {
+            return Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("device `{dev_id}` has no ports"),
+                "Add ports to workspace.toml.",
+            ));
+        }
+        for ep in &endpoints {
+            self.state.set_admin_intent(ep, intent);
+            if intent == AdminIntent::PausedByHuman {
+                self.state.set_actual_state(ep, ActualState::Offline);
+            }
+        }
+        if intent == AdminIntent::Auto {
+            // Best-effort wait for the worker to reconnect after resume.
+            let deadline = Instant::now() + Duration::from_millis(800);
+            loop {
+                let snap = self.state.snapshot();
+                let all_connected = endpoints.iter().all(|ep| {
+                    snap.ports.iter().any(|p| {
+                        p.endpoint_id.0 == *ep && p.actual_state == ActualState::Connected
+                    })
+                });
+                if all_connected || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(json!({
+            "action": action,
+            "ports": endpoints,
+            "state": self.state.snapshot(),
+        }))
     }
 
     fn control_import_digital(

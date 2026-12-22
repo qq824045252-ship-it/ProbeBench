@@ -130,6 +130,36 @@ impl RamRing {
             .unwrap_or_default()
     }
 
+    /// Newest `max_points` samples within the window (oldest-first).
+    pub fn recent_samples_tail(
+        &self,
+        endpoint_id: &str,
+        channel_id: &str,
+        window_ns: i64,
+        now_ns: i64,
+        max_points: usize,
+    ) -> Vec<SamplePoint> {
+        if max_points == 0 {
+            return Vec::new();
+        }
+        let cutoff = now_ns.saturating_sub(window_ns);
+        let Some(q) = self
+            .series
+            .get(&(endpoint_id.to_string(), channel_id.to_string()))
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<SamplePoint> = q
+            .iter()
+            .rev()
+            .filter(|p| p.ts_ns >= cutoff)
+            .take(max_points)
+            .cloned()
+            .collect();
+        out.reverse();
+        out
+    }
+
     pub fn sample_count(&self, endpoint_id: &str, channel_id: &str) -> usize {
         self.series
             .get(&(endpoint_id.to_string(), channel_id.to_string()))

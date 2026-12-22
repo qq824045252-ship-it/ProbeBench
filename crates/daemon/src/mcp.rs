@@ -5,7 +5,9 @@
 //! from `server_instructions.md` (< 1.5 KB budget).
 
 use crate::core::DaemonCore;
-use crate::rpc::{ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope, RpcResponse};
+use crate::rpc::{
+    ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope, RpcResponse, SpectrumParams,
+};
 use core_model::{BenchError, ErrorCode};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -156,11 +158,22 @@ fn call_tool(
             );
             response_result(core.handle(env))
         }
-        "bench_spectrum" => Err(BenchError::new(
-            ErrorCode::ProbeBusy,
-            "bench_spectrum is delivered in Stage 3",
-            "Use `bench_observe` / `emb observe` for Stage 1 time/log summaries.",
-        )),
+        "bench_spectrum" => {
+            let mut p: SpectrumParams = serde_json::from_value(args.clone()).map_err(|e| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("invalid bench_spectrum arguments: {e}"),
+                    "Pass endpoint_id, channel_id and optional window_sec/top_n/filter/workspace per schema.",
+                )
+            })?;
+            let ws = merge_workspace(p.workspace.take(), default_workspace);
+            let env = RpcEnvelope::new(
+                "spectrum",
+                ws,
+                serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
+            );
+            response_result(core.handle(env))
+        }
         "bench_sql" => {
             let mut p: crate::rpc::SqlParams = serde_json::from_value(args.clone()).map_err(|e| {
                 BenchError::new(

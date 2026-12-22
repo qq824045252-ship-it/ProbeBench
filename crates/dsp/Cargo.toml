@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 core-model.workspace = true
+serde.workspace = true
+rustfft.workspace = true

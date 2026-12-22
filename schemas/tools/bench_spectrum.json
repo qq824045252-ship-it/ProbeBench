@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "bench_spectrum",
-  "description": "ReadOnly Stage 3 spectral diagnostics with mandatory SamplingQuality.",
+  "description": "ReadOnly Stage 3 spectral diagnostics (PSD Top-N, harmonics, THD/SNR/SINAD/ENOB, optional filter comparison) with mandatory SamplingQuality.",
   "type": "object",
   "x-permission": "ReadOnly",
   "required": ["endpoint_id", "channel_id"],
@@ -10,6 +10,16 @@
     "channel_id": { "type": "string" },
     "window_sec": { "type": "number", "default": 2.0 },
     "top_n": { "type": "integer", "default": 5, "minimum": 1, "maximum": 20 },
+    "filter": {
+      "type": "object",
+      "required": ["kind", "cutoff_hz"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["lowpass", "highpass", "bandpass"] },
+        "cutoff_hz": { "type": "number", "exclusiveMinimum": 0 },
+        "q": { "type": "number", "default": 0.7071067811865476, "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "workspace": { "type": "string" }
   },
   "additionalProperties": false

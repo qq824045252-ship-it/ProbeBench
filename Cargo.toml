@@ -27,8 +27,10 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 arrow = { version = "60.2.0", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap"] }
 duckdb = "1.20001.0"
+rustfft = "6.4"
 
 core-model = { path = "crates/core-model" }
 transport = { path = "crates/transport" }
 pipeline = { path = "crates/pipeline" }
+dsp = { path = "crates/dsp" }
 storage = { path = "crates/storage" }

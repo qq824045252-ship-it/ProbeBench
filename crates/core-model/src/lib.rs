@@ -241,6 +241,19 @@ impl ObserveSummary {
         }
         self.truncated = true;
 
+        // Pass 0: drop optional spectral hints from the tail before logs/notes.
+        while size(self) > max_bytes {
+            match self.spectral_hints.as_mut() {
+                Some(hints) if !hints.is_empty() => {
+                    hints.pop();
+                }
+                Some(_) => {
+                    self.spectral_hints = None;
+                }
+                None => break,
+            }
+        }
+
         // Pass 1: drop folded logs from the tail across devices in round-robin.
         while size(self) > max_bytes {
             let mut dropped = false;
@@ -299,6 +312,40 @@ mod tests {
         // Expected delta: 1e13 * 5e-6 = 50_000_000 ns
         let expected = 1_000_000_000 + 10_000_000_000_000 + 50_000_000 + 250;
         assert!((aligned - expected).abs() < 2);
+    }
+
+    #[test]
+    fn observe_budget_drops_spectral_hints_before_anomalies() {
+        let mut s = ObserveSummary {
+            state_rev: 1,
+            focus_window: "last 10s".into(),
+            devices: vec![DeviceSummary {
+                device_id: "d1".into(),
+                alias: "MCU1".into(),
+                note: None,
+                anomalies: vec!["ERR: SPI timeout".into()],
+                logs: vec!["boot ok".into()],
+            }],
+            spectral_hints: Some(
+                (0..20)
+                    .map(|i| SpectralHint {
+                        endpoint_id: EndpointId("d1.uart".into()),
+                        channel_id: "ch0".into(),
+                        peak_hz: 1000.0 + i as f64,
+                        note: "padding padding padding padding".into(),
+                    })
+                    .collect(),
+            ),
+            digital_edges: None,
+            truncated: false,
+        };
+        s.enforce_budget(OBSERVE_MAX_BYTES);
+        assert!(s.truncated);
+        assert!(
+            s.spectral_hints.is_none()
+                || s.spectral_hints.as_ref().unwrap().len() < 20
+        );
+        assert!(!s.devices[0].anomalies.is_empty());
     }
 
     #[test]

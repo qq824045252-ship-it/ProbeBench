@@ -6,7 +6,7 @@ use crate::config::{
     load_workspace_file, normalize_workspace_path, parse_workspace_toml, resolve_relative,
     save_workspace_file, workspace_not_found,
 };
-use crate::rpc::{ActParams, ActResult};
+use crate::rpc::{ActParams, ActResult, SpectrumParams};
 use core_model::config::{DeviceConfig, PortConfig, WorkspaceConfig};
 use core_model::symbols::{
     parse_elf_symbols, resolve_watch_symbols, ElfSymbolTable, ResolvedWatchSymbol,
@@ -955,6 +955,87 @@ impl WorkspaceRuntime {
         self.store.query_sql(sql, Some(limit))
     }
 
+    pub fn spectrum(&self, params: &SpectrumParams) -> Result<dsp::SpectrumReport, BenchError> {
+        let port = self
+            .ports
+            .lock()
+            .unwrap()
+            .get(&params.endpoint_id)
+            .cloned()
+            .ok_or_else(|| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("unknown endpoint `{}`", params.endpoint_id),
+                    "Run `emb observe` to list configured endpoints, or check workspace.toml.",
+                )
+            })?;
+        let channel = params.channel_id.clone();
+        let known_channel = port.channels.iter().any(|c| c == &channel) || {
+            let ring = self.ring.lock().unwrap();
+            ring.channel_ids(&params.endpoint_id)
+                .iter()
+                .any(|c| c == &channel)
+        };
+        if !known_channel {
+            return Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!(
+                    "unknown channel `{}` for endpoint `{}`",
+                    channel, params.endpoint_id
+                ),
+                format!("Available channels: {}", port.channels.join(", ")),
+            ));
+        }
+        let window_sec = params
+            .window_sec
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.0)
+            .clamp(0.01, 300.0);
+        let top_n = params.top_n.unwrap_or(5).clamp(1, 20) as usize;
+        let now_ns = self.clock.now_ns();
+        let window_ns = (window_sec * 1e9) as i64;
+        let pts = {
+            let ring = self.ring.lock().unwrap();
+            ring.recent_samples(&params.endpoint_id, &channel, window_ns, now_ns)
+        };
+        if pts.len() < 8 {
+            return Err(BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!(
+                    "not enough samples for spectral analysis on {}/{} (got {}, need >= 8)",
+                    params.endpoint_id,
+                    channel,
+                    pts.len()
+                ),
+                "Wait for more samples or increase --window-sec.",
+            ));
+        }
+        let mut quality = port.sampler.lock().unwrap().quality();
+        if !(quality.effective_hz.is_finite() && quality.effective_hz > 0.0) {
+            let first = pts.first().map(|p| p.ts_ns).unwrap_or(0);
+            let last = pts.last().map(|p| p.ts_ns).unwrap_or(0);
+            if pts.len() > 1 && last > first {
+                quality.effective_hz = (pts.len() - 1) as f64 / ((last - first) as f64 / 1e9);
+            }
+        }
+        let samples: Vec<f32> = pts.iter().map(|p| p.value as f32).collect();
+        let start_ts_ns = pts.first().map(|p| p.ts_ns).unwrap_or(0);
+        let req = dsp::SpectrumRequest {
+            samples,
+            quality,
+            top_n,
+            start_ts_ns,
+            filter: params.filter.clone(),
+        };
+        dsp::analyze_spectrum(&req).map_err(|e| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("spectrum analysis failed: {e}"),
+                "Check that the channel has enough samples and a measurable effective_hz; inspect sampling_quality.",
+            )
+        })
+    }
+
     pub fn register_probe_backend(&self, device_id: &str, backend: Arc<dyn ProbeBackend>) {
         self.probe_backends
             .lock()
@@ -1217,11 +1298,64 @@ impl WorkspaceRuntime {
                 logs,
             });
         }
+        let mut spectral_hints: Vec<SpectralHint> = Vec::new();
+        for dev in &cfg.devices {
+            for port in &dev.ports {
+                let ep = format!("{}.{}", dev.id, port.port_id);
+                let Some((q, has_data)) = quality_by_ep.get(&ep) else {
+                    continue;
+                };
+                if !*has_data || dsp::is_jitter_suppressed(q) {
+                    continue;
+                }
+                let fs = q.effective_hz;
+                if !(fs.is_finite() && fs > 0.0) {
+                    continue;
+                }
+                let non_uniform = q
+                    .warnings
+                    .iter()
+                    .any(|w| w.reason_code == "NON_UNIFORM_STREAM");
+                for ch in ring.channel_ids(&ep) {
+                    let pts = ring.recent_samples_tail(&ep, &ch, window_ns, now_ns, 4096);
+                    if pts.len() < 64 {
+                        continue;
+                    }
+                    let samples: Vec<f32> = pts.iter().map(|p| p.value as f32).collect();
+                    if let Some(peak) = dsp::dominant_peak(&samples, fs) {
+                        let mut note = format!("{:.1} Hz peak (eff {:.1} Hz)", peak.freq_hz, fs);
+                        if non_uniform {
+                            note.push_str("; NON_UNIFORM_STREAM");
+                        }
+                        spectral_hints.push(SpectralHint {
+                            endpoint_id: EndpointId(ep.clone()),
+                            channel_id: ch,
+                            peak_hz: peak.freq_hz,
+                            note,
+                        });
+                        if spectral_hints.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+                if spectral_hints.len() >= 8 {
+                    break;
+                }
+            }
+            if spectral_hints.len() >= 8 {
+                break;
+            }
+        }
+        let spectral_hints = if spectral_hints.is_empty() {
+            None
+        } else {
+            Some(spectral_hints)
+        };
         let mut summary = ObserveSummary {
             state_rev: snap.state_rev,
             focus_window,
             devices,
-            spectral_hints: None,
+            spectral_hints,
             digital_edges: None,
             truncated: false,
         };
@@ -1965,5 +2099,99 @@ impl WorkspaceRuntime {
 impl Drop for WorkspaceRuntime {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod stage3_tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_and_observe_hints_use_measured_stream_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let pty = transport::pty::PtyPair::new().unwrap();
+        let toml = format!(
+            r#"
+[recording]
+mode = "ring"
+ram_ring_minutes = 5
+ring_max_minutes = 30
+ring_max_gb = 4.0
+disk_free_floor_gb = 5.0
+
+[[device]]
+id = "dev"
+alias = "Unit"
+bind = {{ path = "{}" }}
+
+[[device.ports]]
+port_id = "uart"
+kind = "uart"
+baud = 115200
+framing = {{ mode = "line" }}
+parser = "csv"
+channels = 1
+"#,
+            pty.slave_path_string()
+        );
+        let ws = dir.path().join("workspace.toml");
+        std::fs::write(&ws, toml).unwrap();
+        let rt = WorkspaceRuntime::open(ws).unwrap();
+        let port = rt
+            .ports
+            .lock()
+            .unwrap()
+            .get("dev.uart")
+            .cloned()
+            .expect("port");
+        let fs_hz = 1000.0f64;
+        let n = 1024usize;
+        let freq = 50.0f64;
+        {
+            let mut sampler = port.sampler.lock().unwrap();
+            let mut ring = rt.ring.lock().unwrap();
+            for i in 0..n {
+                let ts_ns = (i as f64 * 1e9 / fs_hz) as i64;
+                let value = (2.0 * std::f64::consts::PI * freq * i as f64 / fs_hz).sin();
+                ring.push_samples("dev.uart", &["ch0".to_string()], &[value as f32], ts_ns);
+                sampler.record_frame(ts_ns);
+            }
+        }
+
+        let report = rt
+            .spectrum(&SpectrumParams {
+                endpoint_id: "dev.uart".into(),
+                channel_id: "ch0".into(),
+                window_sec: Some(10.0),
+                top_n: Some(3),
+                filter: Some(dsp::FilterSpec {
+                    kind: "lowpass".into(),
+                    cutoff_hz: 80.0,
+                    q: 0.707,
+                }),
+                workspace: None,
+            })
+            .unwrap();
+        assert!(
+            !report.suppressed_due_to_jitter,
+            "quality={:?}",
+            report.quality
+        );
+        let top = report.top_peaks.first().expect("top peak");
+        assert!((top.freq_hz - freq).abs() < 1.5, "peak {}", top.freq_hz);
+        assert_eq!(report.fundamental_hz.unwrap().round(), 50.0);
+        let cmp = report.filtered.expect("filter comparison");
+        assert!((cmp.after_peak_hz.unwrap() - freq).abs() < 1.5);
+        assert!(cmp.attenuation_db < 0.0);
+
+        let summary = rt.observe(None, 10.0);
+        let hints = summary.spectral_hints.as_ref().expect("spectral hints");
+        assert!(!hints.is_empty());
+        assert_eq!(hints[0].endpoint_id.0, "dev.uart");
+        assert_eq!(hints[0].channel_id, "ch0");
+        assert!((hints[0].peak_hz - freq).abs() < 1.5);
+        let encoded = serde_json::to_vec(&summary).unwrap();
+        assert!(encoded.len() <= OBSERVE_MAX_BYTES);
+        rt.shutdown();
     }
 }

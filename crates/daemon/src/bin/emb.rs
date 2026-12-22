@@ -3,7 +3,10 @@ use daemon::core::DaemonCore;
 use daemon::doctor::{render_human, run_doctor};
 use daemon::ipc::{default_socket_path, send_request};
 use daemon::resolve_workspace_path;
-use daemon::rpc::{ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope, SqlParams};
+use daemon::rpc::{
+    ActParams, ControlParams, GrantSpec, ObserveParams, RpcEnvelope, SpectrumParams, SqlParams,
+};
+use dsp::FilterSpec;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -123,7 +126,7 @@ fn run() -> CliResult {
             Ok(ExitCode::SUCCESS)
         }
         "--version" | "version" => {
-            println!("emb 0.1.0 (EmbeddedBench Stage 1)");
+            println!("emb 0.1.0 (EmbeddedBench Stage 3)");
             Ok(ExitCode::SUCCESS)
         }
         "observe" => cmd_observe(rest),
@@ -132,15 +135,7 @@ fn run() -> CliResult {
         "doctor" => cmd_doctor(rest),
         "mcp" => cmd_mcp(rest),
         "sql" => cmd_sql(rest),
-        "spectrum" => {
-            let err = BenchError::new(
-                ErrorCode::ProbeBusy,
-                "`emb spectrum` is delivered in Stage 3",
-                "Use `emb observe` / `emb sql` / `emb act` / `emb ctl` for Stage 2.",
-            );
-            println!("{}", serde_json::to_string(&err).unwrap_or_default());
-            Ok(ExitCode::from(1))
-        }
+        "spectrum" => cmd_spectrum(rest),
         other => Err(usage_error(&format!("unknown subcommand `{other}`"))),
     }
 }
@@ -220,6 +215,94 @@ fn cmd_sql(args: &[String]) -> CliResult {
     dispatch(
         &socket,
         RpcEnvelope::new("sql", Some(ws.to_string_lossy().into_owned()), params),
+    )
+}
+
+fn cmd_spectrum(args: &[String]) -> CliResult {
+    let mut endpoint_id = None;
+    let mut channel_id = None;
+    let mut window_sec = None;
+    let mut top_n = None;
+    let mut filter_kind = None;
+    let mut filter_cutoff = None;
+    let mut filter_q = None;
+    let mut workspace = None;
+    let mut socket = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--endpoint-id" => endpoint_id = Some(next_value(args, &mut i, inline)?),
+            "--channel-id" => channel_id = Some(next_value(args, &mut i, inline)?),
+            "--window-sec" => {
+                let v = next_value(args, &mut i, inline)?;
+                window_sec = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| usage_error("--window-sec must be a number"))?,
+                );
+            }
+            "--top-n" => {
+                let v = next_value(args, &mut i, inline)?;
+                top_n = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| usage_error("--top-n must be an integer"))?,
+                );
+            }
+            "--filter-kind" => filter_kind = Some(next_value(args, &mut i, inline)?),
+            "--filter-cutoff-hz" => {
+                let v = next_value(args, &mut i, inline)?;
+                filter_cutoff = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| usage_error("--filter-cutoff-hz must be a number"))?,
+                );
+            }
+            "--filter-q" => {
+                let v = next_value(args, &mut i, inline)?;
+                filter_q = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| usage_error("--filter-q must be a number"))?,
+                );
+            }
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
+            other => return Err(usage_error(&format!("unknown spectrum flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let endpoint_id =
+        endpoint_id.ok_or_else(|| usage_error("spectrum requires --endpoint-id <EP>"))?;
+    let channel_id =
+        channel_id.ok_or_else(|| usage_error("spectrum requires --channel-id <CH>"))?;
+    let filter = match (filter_kind, filter_cutoff) {
+        (None, None) => {
+            if filter_q.is_some() {
+                return Err(usage_error("--filter-q requires --filter-cutoff-hz"));
+            }
+            None
+        }
+        (kind, Some(cutoff_hz)) => Some(FilterSpec {
+            kind: kind.unwrap_or_else(|| "lowpass".to_string()),
+            cutoff_hz,
+            q: filter_q.unwrap_or(0.707_106_781_186_547_6),
+        }),
+        (Some(_), None) => {
+            return Err(usage_error("--filter-kind requires --filter-cutoff-hz"))
+        }
+    };
+    let ws = resolve_cli_workspace(workspace, true)?.expect("required workspace");
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let params = serde_json::to_value(SpectrumParams {
+        endpoint_id,
+        channel_id,
+        window_sec,
+        top_n,
+        filter,
+        workspace: None,
+    })
+    .unwrap();
+    dispatch(
+        &socket,
+        RpcEnvelope::new("spectrum", Some(ws.to_string_lossy().into_owned()), params),
     )
 }
 
@@ -499,10 +582,13 @@ fn cmd_mcp(args: &[String]) -> CliResult {
 
 fn print_help() {
     println!(
-        "EmbeddedBench `emb` CLI (Stage 1)\n\
+        "EmbeddedBench `emb` CLI (Stage 3)\n\
          \n\
          Usage:\n\
          \x20 emb observe [--focus <device|annotation>] [--window-sec N] [--workspace PATH]\n\
+         \x20 emb spectrum --endpoint-id EP --channel-id CH [--window-sec N] [--top-n N]\n\
+         \x20              [--filter-kind lowpass|highpass|bandpass --filter-cutoff-hz F [--filter-q Q]]\n\
+         \x20              [--workspace PATH]\n\
          \x20 emb sql [--sql] <SELECT ...> [--limit N] [--workspace PATH]\n\
          \x20 emb act --device-id <dev> --action <tx|repl_exec|flash|reset|release_probe|reattach>\n\
          \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\

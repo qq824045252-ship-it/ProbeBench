@@ -52,6 +52,20 @@ pub struct ActResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectrumParams {
+    pub endpoint_id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub window_sec: Option<f64>,
+    #[serde(default)]
+    pub top_n: Option<u32>,
+    #[serde(default)]
+    pub filter: Option<dsp::FilterSpec>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlParams {
     pub sql: String,
     #[serde(default)]

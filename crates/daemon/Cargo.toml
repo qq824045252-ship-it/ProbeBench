@@ -20,6 +20,7 @@ path = "src/bin/emb.rs"
 core-model.workspace = true
 transport.workspace = true
 pipeline.workspace = true
+dsp.workspace = true
 storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true

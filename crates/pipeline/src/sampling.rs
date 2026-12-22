@@ -60,6 +60,23 @@ impl SamplingTracker {
         self.jitter_p95_us
     }
 
+    /// Effective HIGH_JITTER threshold: at least the configured absolute floor,
+    /// but never below 10% of the measured sample period so low-rate streams are
+    /// not unfairly suppressed by scheduler wake-up noise.
+    pub fn effective_jitter_threshold_us(&self) -> f64 {
+        let rate = if self.effective_hz > 0.0 {
+            self.effective_hz
+        } else {
+            self.nominal_hz.unwrap_or(0.0)
+        };
+        let relative = if rate > 0.0 {
+            0.1 * 1_000_000.0 / rate
+        } else {
+            0.0
+        };
+        self.jitter_threshold_us.max(relative)
+    }
+
     pub fn record_frame(&mut self, ts_ns: i64) {
         self.arrival_ns.push_back(ts_ns);
         while self.arrival_ns.len() > self.max_arrivals {
@@ -140,7 +157,7 @@ impl SamplingTracker {
                         .into(),
             });
         }
-        if self.jitter_p95_us > self.jitter_threshold_us {
+        if self.jitter_p95_us > self.effective_jitter_threshold_us() {
             warnings.push(QualityWarning {
                 reason_code: "HIGH_JITTER".into(),
                 suggested_action:

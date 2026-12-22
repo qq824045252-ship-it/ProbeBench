@@ -5,7 +5,9 @@
 use crate::config::normalize_workspace_path;
 use crate::doctor::run_doctor;
 use crate::engine::{scan_devices_json, WorkspaceRuntime};
-use crate::rpc::{ActParams, ControlParams, ObserveParams, RpcEnvelope, RpcResponse, SqlParams};
+use crate::rpc::{
+    ActParams, ControlParams, ObserveParams, RpcEnvelope, RpcResponse, SpectrumParams, SqlParams,
+};
 use core_model::{BenchError, ErrorCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -196,11 +198,26 @@ impl DaemonCore {
                     )
                 })
             }
-            "spectrum" => Err(BenchError::new(
-                ErrorCode::ProbeBusy,
-                "`spectrum` is delivered in Stage 3",
-                "Use `emb observe` / `emb sql` / `emb act` / `emb ctl` for Stage 2.",
-            )),
+            "spectrum" => {
+                let p: SpectrumParams = serde_json::from_value(env.params.clone()).map_err(|e| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("invalid spectrum params: {e}"),
+                        "Pass endpoint_id, channel_id and optional window_sec/top_n/filter/workspace per schema.",
+                    )
+                })?;
+                let ws_arg = env.workspace.clone().or(p.workspace.clone());
+                let ws = self.resolve_workspace(ws_arg.as_deref())?;
+                let rt = self.get_or_open_runtime(&ws)?;
+                let res = rt.spectrum(&p)?;
+                serde_json::to_value(res).map_err(|e| {
+                    BenchError::new(
+                        ErrorCode::ProbeBusy,
+                        format!("failed to serialize spectrum report: {e}"),
+                        "Retry.",
+                    )
+                })
+            }
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown IPC method `{other}`"),

@@ -43,6 +43,14 @@ fn vcd_import_alignment_and_duckdb_asof_join() {
     assert_eq!(import.transitions[3].ts_ns, 3000);
     assert_eq!(import.transitions[3].mask, 0b011);
     assert_eq!(import.signals.len(), 3);
+    assert_eq!(
+        import.signals,
+        vec![
+            (0u8, "CS".to_string()),
+            (1u8, "SCLK".to_string()),
+            (2u8, "MOSI".to_string())
+        ]
+    );
 
     let stats = store.import_digital(&import, 0, 250, 1.000001).unwrap();
     assert_eq!(stats.transitions, 4);
@@ -122,6 +130,14 @@ fn csv_import_parses_units_and_signal_map() {
     assert_eq!(import.transitions[3].ts_ns, 3000);
     assert_eq!(import.transitions[3].mask, 0b101);
     assert_eq!(import.signals.len(), 3);
+    assert_eq!(
+        import.signals,
+        vec![
+            (0u8, "CS".to_string()),
+            (1u8, "SCLK".to_string()),
+            (2u8, "MOSI".to_string())
+        ]
+    );
 
     let dir = tempdir().unwrap();
     let store = SptStore::open(dir.path().join("csv.spt"), SptConfig::default()).unwrap();

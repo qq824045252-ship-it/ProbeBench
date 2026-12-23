@@ -217,17 +217,44 @@ fn estimate_baud(segments: &[(i64, bool)]) -> u64 {
     const STANDARD: &[u64] = &[
         9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
     ];
-    let mut min_pulse = i64::MAX;
+    // Most common short pulse width approximates one bit time better than the
+    // absolute minimum (which can be a sampling glitch).
+    let mut widths: Vec<i64> = Vec::new();
     for pair in segments.windows(2) {
         let dt = pair[1].0 - pair[0].0;
-        if dt > 0 && dt < min_pulse {
-            min_pulse = dt;
+        if dt > 0 {
+            widths.push(dt);
         }
     }
-    if min_pulse == i64::MAX || min_pulse <= 0 {
+    if widths.is_empty() {
         return 115200;
     }
-    let est = 1_000_000_000.0 / min_pulse as f64;
+    widths.sort_unstable();
+    let cutoff = widths[widths.len() / 4].max(1);
+    let short: Vec<i64> = widths.iter().copied().filter(|w| *w <= cutoff.max(1)).collect();
+    let bit_ns = if short.is_empty() {
+        widths[0]
+    } else {
+        let mut best = short[0];
+        let mut best_count = 0usize;
+        let mut i = 0usize;
+        while i < short.len() {
+            let mut j = i;
+            while j < short.len() && short[j] == short[i] {
+                j += 1;
+            }
+            if j - i > best_count {
+                best_count = j - i;
+                best = short[i];
+            }
+            i = j;
+        }
+        best
+    };
+    if bit_ns <= 0 {
+        return 115200;
+    }
+    let est = 1_000_000_000.0 / bit_ns as f64;
     STANDARD
         .iter()
         .copied()
@@ -268,6 +295,12 @@ pub fn decode_uart(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Ve
         let (start_ts, level) = segments[i];
         let prev_level = segments[i - 1].1;
         if prev_level && !level && start_ts >= next_allowed {
+            let bit_us_f = bit_ns / 2.0;
+            // Reject glitches: the line must still be low at the middle of the
+            // start bit, otherwise this is a short pulse rather than a frame.
+            if level_at(&segments, start_ts + bit_us_f.round() as i64) {
+                continue;
+            }
             let sample_bit = |b: u32| -> bool {
                 let t = start_ts + ((1.5 + b as f64) * bit_ns).round() as i64;
                 level_at(&segments, t)
@@ -470,6 +503,21 @@ mod tests {
         let decoded: Vec<u8> = frames.iter().flat_map(|f| f.bytes.clone()).collect();
         assert_eq!(decoded, vec![0x55, 0xA3], "{frames:?}");
         assert!(frames[0].summary.contains("baud=115200"));
+    }
+
+    #[test]
+    fn uart_auto_baud_ignores_sampling_glitch_pulses() {
+        // 115200 baud (8.68 us bit) with one 2 us glitch pulse that would fool
+        // a naive min-pulse baud estimator into thinking ~500 kbaud.
+        let bit_ns = (1_000_000_000.0_f64 / 115_200.0).round() as i64;
+        let mut wave = uart_waveform(&[0x41], 115_200);
+        let mut extra = vec![(100i64, 0u64), (102i64, 1u64)];
+        wave.append(&mut extra);
+        wave.sort_by_key(|(ts, _)| *ts);
+        let frames = decode_uart(&wave, &bits(&[("TX", 0)]));
+        let decoded: Vec<u8> = frames.iter().flat_map(|f| f.bytes.clone()).collect();
+        assert_eq!(decoded, vec![0x41], "{frames:?} bit_ns={bit_ns}");
+        assert!(frames[0].summary.contains("baud=115200"), "{}", frames[0].summary);
     }
 
     #[test]

@@ -97,6 +97,15 @@ fn lookup_bit(channel_map: &[(u8, String)], name: &str) -> Option<u8> {
         })
 }
 
+/// Preferred signal name for a mapped bit: the workspace alias when present.
+fn alias_for_bit(channel_map: &[(u8, String)], bit: u8, fallback: &str) -> String {
+    channel_map
+        .iter()
+        .find(|(b, _)| *b == bit)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 struct VarInfo {
     /// `bits[j]` is the bank bit for VCD value bit `j` (LSB = 0).
     bits: Vec<Option<u8>>,
@@ -214,7 +223,11 @@ pub fn parse_vcd(
                     };
                     if let Some(bit) = mapped {
                         if bit < 64 {
-                            used.entry(bit).or_insert_with(|| name.clone());
+                            let alias = match channel_map {
+                                Some(map) => alias_for_bit(map, bit, &name),
+                                None => name.clone(),
+                            };
+                            used.entry(bit).or_insert(alias);
                             bits.push(Some(bit));
                             continue;
                         }
@@ -414,13 +427,7 @@ pub fn parse_csv_digital(
     let mut signals: BTreeMap<u8, String> = BTreeMap::new();
     for (idx, col) in header.iter().enumerate().skip(1) {
         let mapped = if let Some(map) = channel_map {
-            lookup_bit(map, col).map(|bit| {
-                if let Some((_, name)) = map.iter().find(|(b, _)| *b == bit) {
-                    (bit, name.clone())
-                } else {
-                    (bit, (*col).to_string())
-                }
-            })
+            lookup_bit(map, col).map(|bit| (bit, alias_for_bit(map, bit, col)))
         } else {
             let bit = (idx - 1) as u8;
             (bit < 64).then(|| (bit, (*col).to_string()))

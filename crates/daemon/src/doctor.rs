@@ -85,16 +85,43 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+/// Serial-group membership is only a problem when it actually prevents
+/// access: udev ACL/0666 rules granting read/write to every discovered port
+/// make `uucp`/`dialout` unnecessary.
+fn serial_group_check_ok(group_ok: bool, port_count: usize, denied: &[String]) -> bool {
+    group_ok || (port_count > 0 && denied.is_empty())
+}
+
 pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
     let mut checks = Vec::new();
 
+    let roots = transport::discovery::DiscoveryRoots::system();
+    let devices = transport::discovery::discover_devices(&roots);
+    let port_count: usize = devices.iter().map(|d| d.ports.len()).sum();
+    let denied: Vec<String> = devices
+        .iter()
+        .flat_map(|d| d.ports.iter())
+        .filter_map(|p| match transport::discovery::check_serial_access(&p.dev_path) {
+            Ok(()) => None,
+            Err(e) => Some(format!("{} ({e})", p.dev_path)),
+        })
+        .collect();
+
     let groups = current_groups();
     let group_ok = has_serial_group(&groups);
+    let acl_granted = port_count > 0 && denied.is_empty();
+    let serial_ok = serial_group_check_ok(group_ok, port_count, &denied);
     checks.push(check(
         "serial_group",
-        group_ok,
+        serial_ok,
         if group_ok {
             format!("user is in serial group(s): {}", groups.join(" "))
+        } else if acl_granted {
+            format!(
+                "user groups [{}] lack uucp/dialout, but udev/ACL rules grant read/write access to all {} serial port(s)",
+                groups.join(" "),
+                port_count
+            )
         } else {
             format!("user groups [{}] lack uucp/dialout", groups.join(" "))
         },
@@ -210,9 +237,6 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
         ));
     }
 
-    let roots = transport::discovery::DiscoveryRoots::system();
-    let devices = transport::discovery::discover_devices(&roots);
-    let port_count: usize = devices.iter().map(|d| d.ports.len()).sum();
     checks.push(check(
         "serial_devices",
         port_count > 0,
@@ -224,14 +248,6 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
         Some("Connect a DAPLink/MicroLink/USB-UART device and re-run `emb doctor`"),
     ));
 
-    let denied: Vec<String> = devices
-        .iter()
-        .flat_map(|d| d.ports.iter())
-        .filter_map(|p| match transport::discovery::check_serial_access(&p.dev_path) {
-            Ok(()) => None,
-            Err(e) => Some(format!("{} ({e})", p.dev_path)),
-        })
-        .collect();
     checks.push(check(
         "serial_access",
         denied.is_empty(),
@@ -305,6 +321,14 @@ mod tests {
         assert!(human.contains("EmbeddedBench doctor"));
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("serial_group"));
+    }
+
+    #[test]
+    fn serial_group_is_ok_when_udev_acl_grants_all_ports() {
+        assert!(serial_group_check_ok(false, 2, &[]));
+        assert!(!serial_group_check_ok(false, 2, &["/dev/ttyACM0 (denied)".into()]));
+        assert!(!serial_group_check_ok(false, 0, &[]));
+        assert!(serial_group_check_ok(true, 0, &[]));
     }
 
     #[test]

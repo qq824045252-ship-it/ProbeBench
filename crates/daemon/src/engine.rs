@@ -182,6 +182,27 @@ impl Drop for LogicCaptureGuard {
     }
 }
 
+struct LogicWatchHandle {
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Exclusive logic-capture lease. Also pauses the background logic watch for
+/// the duration of an explicit capture and lets it resume afterwards.
+struct LogicCaptureLock<'a> {
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    explicit: &'a AtomicBool,
+    pause: &'a AtomicBool,
+}
+
+impl Drop for LogicCaptureLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.guard.take();
+        self.explicit.store(false, Ordering::SeqCst);
+        self.pause.store(false, Ordering::SeqCst);
+    }
+}
+
 fn read_capture_text(path: &Path, what: &str) -> Result<String, BenchError> {
     let meta = std::fs::metadata(path).map_err(|e| {
         BenchError::new(
@@ -263,7 +284,7 @@ impl SyncStatus {
                 max_residual_us,
                 rms_residual_us,
             } => Self {
-                mode: "ch7_hw".into(),
+                mode: "sync_hw".into(),
                 residual_us: Some(*max_residual_us),
                 rms_residual_us: Some(*rms_residual_us),
                 matched_anchors: Some(*matched_anchors),
@@ -805,6 +826,9 @@ pub struct WorkspaceRuntime {
     action_log: Mutex<Vec<ActionRecord>>,
     sync_status: Mutex<HashMap<String, SyncStatus>>,
     logic_capture_lock: Mutex<()>,
+    logic_watch: Mutex<Option<LogicWatchHandle>>,
+    logic_watch_pause: AtomicBool,
+    logic_explicit_capture: AtomicBool,
     next_act_id: AtomicU64,
     next_ann_id: AtomicU64,
     discovery_roots: DiscoveryRoots,
@@ -925,6 +949,9 @@ impl WorkspaceRuntime {
             action_log: Mutex::new(Vec::new()),
             sync_status: Mutex::new(HashMap::new()),
             logic_capture_lock: Mutex::new(()),
+            logic_watch: Mutex::new(None),
+            logic_watch_pause: AtomicBool::new(false),
+            logic_explicit_capture: AtomicBool::new(false),
             next_act_id: AtomicU64::new(prior_acts),
             next_ann_id: AtomicU64::new(0),
             discovery_roots: roots,
@@ -946,6 +973,7 @@ impl WorkspaceRuntime {
             }
         }
         rt.start_all();
+        rt.start_logic_watch();
         Ok(rt)
     }
 
@@ -1096,6 +1124,7 @@ impl WorkspaceRuntime {
     }
 
     pub fn shutdown(&self) {
+        self.stop_logic_watch();
         let handles: Vec<WorkerHandle> = {
             let mut w = self.workers.lock().unwrap();
             w.drain(..).collect()
@@ -1426,6 +1455,130 @@ impl WorkspaceRuntime {
 
     /// Retry a logic window once at double length when the first capture did
     /// not collect enough `@SYNC` anchors (PA2 period is ~200 ms).
+    fn logic_busy_error() -> BenchError {
+        BenchError::new(
+            ErrorCode::ProbeBusy,
+            "logic analyzer is busy: another --with-logic capture is in progress",
+            "Wait for the current capture to finish and retry.",
+        )
+    }
+
+    /// Acquire the exclusive logic-capture lease. If a background logic watch
+    /// is enabled, wait up to `watch_wait_ms` for its in-flight window to end
+    /// (the watch is paused first). A second explicit capture fails fast.
+    fn begin_logic_capture(&self, watch_wait_ms: u64) -> Result<LogicCaptureLock<'_>, BenchError> {
+        if self
+            .logic_explicit_capture
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(Self::logic_busy_error());
+        }
+        self.logic_watch_pause.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_millis(watch_wait_ms);
+        loop {
+            match self.logic_capture_lock.try_lock() {
+                Ok(guard) => {
+                    return Ok(LogicCaptureLock {
+                        guard: Some(guard),
+                        explicit: &self.logic_explicit_capture,
+                        pause: &self.logic_watch_pause,
+                    })
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    self.logic_explicit_capture.store(false, Ordering::SeqCst);
+                    self.logic_watch_pause.store(false, Ordering::SeqCst);
+                    return Err(Self::logic_busy_error());
+                }
+            }
+        }
+    }
+
+    fn watch_wait_ms(lc: &LogicCaptureConfig) -> u64 {
+        if lc.auto_capture_interval_ms.unwrap_or(0) > 0 {
+            lc.duration_ms.unwrap_or(700).min(6000) + 1500
+        } else {
+            0
+        }
+    }
+
+    fn stop_logic_watch(&self) {
+        let handle = self.logic_watch.lock().unwrap().take();
+        if let Some(mut h) = handle {
+            h.shutdown.store(true, Ordering::SeqCst);
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// Optional rolling logic capture: when `[logic_capture]
+    /// auto_capture_interval_ms` is set, periodically capture a `duration_ms`
+    /// window and ingest it (sync-aligned + decoded) so `observe` / SQL always
+    /// expose fresh logic edges without an explicit capture call.
+    fn start_logic_watch(self: &Arc<Self>) {
+        let cfg = self.config.lock().unwrap().clone();
+        let Some(lc) = cfg.logic_capture.clone() else {
+            return;
+        };
+        let Some(interval_ms) = lc.auto_capture_interval_ms.filter(|v| *v > 0) else {
+            return;
+        };
+        let Some(dev_id) = cfg.devices.first().map(|d| d.id.clone()) else {
+            return;
+        };
+        if !crate::logic_backend_from_config(&lc).is_available() {
+            return;
+        }
+        let duration_ms = lc.duration_ms.unwrap_or(700).max(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd = shutdown.clone();
+        let weak = Arc::downgrade(self);
+        let join = std::thread::Builder::new()
+            .name("emb-logic-watch".into())
+            .spawn(move || {
+                let mut seq: u64 = 0;
+                while !sd.load(Ordering::SeqCst) {
+                    let Some(rt) = weak.upgrade() else {
+                        break;
+                    };
+                    if !rt.logic_watch_pause.load(Ordering::SeqCst) {
+                        if let Ok(_guard) = rt.logic_capture_lock.try_lock() {
+                            if !rt.logic_watch_pause.load(Ordering::SeqCst) {
+                                let tag = format!("watch-{seq}");
+                                seq += 1;
+                                let start_ns = rt.clock.now_ns();
+                                let _ = rt.capture_logic_window(
+                                    &lc,
+                                    &dev_id,
+                                    start_ns,
+                                    duration_ms,
+                                    &tag,
+                                );
+                            }
+                        }
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(interval_ms);
+                    while Instant::now() < deadline && !sd.load(Ordering::SeqCst) {
+                        if rt.logic_watch_pause.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            })
+            .ok();
+        if let Some(join) = join {
+            *self.logic_watch.lock().unwrap() = Some(LogicWatchHandle {
+                shutdown,
+                join: Some(join),
+            });
+        }
+    }
+
     fn capture_logic_with_anchor_retry(
         &self,
         lc: &LogicCaptureConfig,
@@ -2266,13 +2419,12 @@ impl WorkspaceRuntime {
         // fast with a structured busy error instead of letting two sigrok-cli
         // processes race over USB.
         let _logic_capture_guard = if params.with_logic {
-            Some(self.logic_capture_lock.try_lock().map_err(|_| {
-                BenchError::new(
-                    ErrorCode::ProbeBusy,
-                    "logic analyzer is busy: another --with-logic capture is in progress",
-                    "Wait for the current capture to finish and retry.",
-                )
-            })?)
+            let wait_ms = cfg
+                .logic_capture
+                .as_ref()
+                .map(Self::watch_wait_ms)
+                .unwrap_or(0);
+            Some(self.begin_logic_capture(wait_ms)?)
         } else {
             None
         };
@@ -2636,7 +2788,7 @@ impl WorkspaceRuntime {
     }
 
     pub fn control(
-        &self,
+        self: &Arc<Self>,
         action: &str,
         device_id: Option<&str>,
         params: Value,
@@ -2765,7 +2917,7 @@ impl WorkspaceRuntime {
 
     /// Read-only logic analyzer capture (never touches MCU state, no grant).
     fn control_capture_logic(
-        &self,
+        self: &Arc<Self>,
         device_id: Option<&str>,
         params: &Value,
     ) -> Result<Value, BenchError> {
@@ -2795,13 +2947,6 @@ impl WorkspaceRuntime {
                 "Add `[logic_capture] backend = \"sigrok-cli\" ...` to workspace.toml.",
             )
         })?;
-        let _guard = self.logic_capture_lock.try_lock().map_err(|_| {
-            BenchError::new(
-                ErrorCode::ProbeBusy,
-                "logic analyzer is busy: another logic capture is in progress",
-                "Wait for the current capture to finish and retry.",
-            )
-        })?;
         let duration_ms = params
             .get("duration_ms")
             .and_then(|v| v.as_u64())
@@ -2810,6 +2955,7 @@ impl WorkspaceRuntime {
         if let Some(rate) = params.get("sample_rate_hz").and_then(|v| v.as_u64()) {
             lc_eff.sample_rate_hz = Some(rate);
         }
+        let _guard = self.begin_logic_capture(Self::watch_wait_ms(&lc_eff))?;
         let tag = format!("ctl-{}", self.clock.now_ns());
         let mut result = self.capture_logic_with_anchor_retry(
             &lc_eff,
@@ -3042,9 +3188,13 @@ impl WorkspaceRuntime {
         }))
     }
 
-    pub fn apply_config(&self, new_cfg: WorkspaceConfig) -> Result<Value, BenchError> {
+    pub fn apply_config(
+        self: &Arc<Self>,
+        new_cfg: WorkspaceConfig,
+    ) -> Result<Value, BenchError> {
         new_cfg.validate()?;
         save_workspace_file(&self.workspace_path, &new_cfg)?;
+        self.stop_logic_watch();
         let old_cfg = {
             let mut c = self.config.lock().unwrap();
             let old = c.clone();
@@ -3077,6 +3227,7 @@ impl WorkspaceRuntime {
             .cloned()
             .collect();
         self.state.bump();
+        self.start_logic_watch();
         Ok(json!({
             "applied": true,
             "started": started,

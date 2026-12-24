@@ -207,10 +207,10 @@ pub struct DigitalEdgeSummary {
     pub endpoint_id: EndpointId,
     pub signal_name: String,
     pub transitions: u32,
-    /// `ch7_hw` when CH7 hardware sync calibration is active, otherwise omitted.
+    /// `sync_hw` when hardware sync calibration (PA2 SYNC) is active, otherwise omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_mode: Option<String>,
-    /// Max residual in microseconds for `ch7_hw` alignment.
+    /// Max residual in microseconds for `sync_hw` alignment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_residual_us: Option<f64>,
 }
@@ -225,7 +225,7 @@ pub struct DeviceSummary {
 }
 
 /// Compact hardware-sync health for one device (PA2 SYNC alignment).
-/// `mode=ch7_hw` means hardware aligned; otherwise `reason_code` explains the
+/// `mode=sync_hw` means hardware aligned; otherwise `reason_code` explains the
 /// quality degradation so the AI does not trust aliased timestamps blindly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncSummary {

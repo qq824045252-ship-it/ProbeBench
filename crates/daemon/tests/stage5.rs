@@ -843,7 +843,7 @@ fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
         )
         .expect("import vcd with ch7 sync");
     let sync = &res["sync"];
-    assert_eq!(sync["mode"], json!("ch7_hw"), "{res}");
+    assert_eq!(sync["mode"], json!("sync_hw"), "{res}");
     let matched = sync["matched_anchors"].as_u64().unwrap();
     assert!(matched >= 2, "matched {matched}");
     let residual = sync["residual_us"].as_f64().unwrap();
@@ -859,7 +859,7 @@ fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
     // Observe annotates digital edges with the hardware sync calibration.
     let summary = rt.observe(None, 10.0);
     let edges = summary.digital_edges.as_ref().expect("edges");
-    assert_eq!(edges[0].sync_mode.as_deref(), Some("ch7_hw"));
+    assert_eq!(edges[0].sync_mode.as_deref(), Some("sync_hw"));
     assert!(edges[0].sync_residual_us.unwrap() < 1.0);
     rt.shutdown();
 }
@@ -951,7 +951,7 @@ fn control_capture_logic_is_read_only_and_syncs_pa2() {
     assert_eq!(res["read_only"], json!(true), "{res}");
     assert_eq!(res["action"], json!("capture_logic"), "{res}");
     let sync = &res["sync"];
-    assert_eq!(sync["mode"], json!("ch7_hw"), "{res}");
+    assert_eq!(sync["mode"], json!("sync_hw"), "{res}");
     assert!(sync["matched_anchors"].as_u64().unwrap() >= 2, "{res}");
     assert!(sync["residual_us"].as_f64().unwrap() < 1.0, "{res}");
 
@@ -963,7 +963,7 @@ fn control_capture_logic_is_read_only_and_syncs_pa2() {
     let summary = rt.observe(None, 10.0);
     let sync = summary.sync.as_ref().expect("sync health in observe");
     assert_eq!(sync[0].device_id, "dev", "{sync:?}");
-    assert_eq!(sync[0].mode, "ch7_hw", "{sync:?}");
+    assert_eq!(sync[0].mode, "sync_hw", "{sync:?}");
     assert!(sync[0].residual_us.unwrap() < 1.0, "{sync:?}");
     assert!(sync[0].anchors.unwrap() >= 2, "{sync:?}");
     let encoded = serde_json::to_vec(&summary).unwrap();
@@ -1017,12 +1017,87 @@ fn capture_logic_auto_extends_when_sync_anchors_insufficient() {
     let res = rt
         .control("capture_logic", Some("dev"), json!({"duration_ms": 40}))
         .expect("capture_logic with retry");
-    assert_eq!(res["sync"]["mode"], json!("ch7_hw"), "{res}");
+    assert_eq!(res["sync"]["mode"], json!("sync_hw"), "{res}");
     assert!(
         res["auto_extended_ms"].as_u64().is_some(),
         "expected retry marker: {res}"
     );
     rt.shutdown();
+}
+
+#[test]
+fn logic_watch_auto_captures_fresh_edges_and_yields_to_explicit_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let anchors: Vec<(u32, u64)> = (0..8u32)
+        .map(|s| (s, 1_000_000 + s as u64 * 200_000))
+        .collect();
+    let fixture = dir.path().join("sync.vcd");
+    std::fs::write(&fixture, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
+    let script = fake_sigrok_script(dir.path(), &fixture);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        format!(
+            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
+            script.display()
+        )
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let mut rtt_lines = String::new();
+    for (seq, us) in &anchors {
+        rtt_lines.push_str(&format!("@SYNC seq={seq} us={us}\n"));
+    }
+    pty.write_master(rtt_lines.as_bytes()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+
+    // No explicit capture call: the watch loop must ingest aligned windows on
+    // its own so observe/SQL have fresh edges and decoded frames.
+    assert!(wait_until(Duration::from_secs(6), || {
+        let summary = rt.observe(None, 10.0);
+        summary
+            .sync
+            .as_ref()
+            .map(|s| s.iter().any(|x| x.mode == "sync_hw"))
+            .unwrap_or(false)
+            && summary.digital_edges.is_some()
+    }));
+    let aligned = rt
+        .sql("SELECT count(*) AS n FROM v_digital_aligned", 10)
+        .unwrap();
+    assert!(
+        aligned.rows[0][0].as_i64().unwrap_or(0) > 0,
+        "watch did not ingest aligned digital samples: {aligned:?}"
+    );
+    assert!(rt.action_log().is_empty(), "watch must stay read-only");
+
+    // An explicit capture pauses the watch and still succeeds instead of busy.
+    let res = rt
+        .control("capture_logic", Some("dev"), json!({"duration_ms": 40}))
+        .expect("explicit capture should preempt background watch");
+    assert_eq!(res["sync"]["mode"], json!("sync_hw"), "{res}");
+
+    // Shutdown must stop the watch thread; SQL count stays stable afterwards.
+    rt.shutdown();
+    let n1 = rt
+        .sql("SELECT count(*) AS n FROM v_digital_aligned", 10)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let n2 = rt
+        .sql("SELECT count(*) AS n FROM v_digital_aligned", 10)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(n1, n2, "watch kept capturing after shutdown");
 }
 
 #[test]
@@ -1106,7 +1181,7 @@ fn sync_anchors_persist_across_restart_for_offline_align() {
             }),
         )
         .expect("offline import after restart");
-    assert_eq!(res["sync"]["mode"], json!("ch7_hw"), "{res}");
+    assert_eq!(res["sync"]["mode"], json!("sync_hw"), "{res}");
     assert!(res["sync"]["residual_us"].as_f64().unwrap() < 1.0, "{res}");
     rt2.shutdown();
 }

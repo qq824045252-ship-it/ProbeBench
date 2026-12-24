@@ -253,6 +253,7 @@ mod tests {
             channels: Some("D1=UART_TX,D2=SYNC".into()),
             binary: None,
             duration_ms: Some(900),
+            auto_capture_interval_ms: None,
         };
         let backend = SigrokCliBackend::from_config(&cfg);
         let args = backend.command_args(Path::new("/tmp/cap.vcd"), 900);

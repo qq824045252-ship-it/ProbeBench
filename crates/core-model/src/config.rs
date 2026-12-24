@@ -162,6 +162,12 @@ pub struct LogicCaptureConfig {
     /// Optional capture window in milliseconds for `--with-logic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Optional background logic watch interval in milliseconds. When set, the
+    /// daemon repeatedly captures rolling windows (`duration_ms`) so
+    /// `bench_observe` / `bench_sql` see fresh logic edges and decoded frames
+    /// without an explicit capture request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_capture_interval_ms: Option<u64>,
 }
 
 impl WorkspaceConfig {

@@ -21,7 +21,7 @@ pub struct LogicPulse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode")]
 pub enum SyncAlignmentResult {
-    #[serde(rename = "ch7_hw")]
+    #[serde(rename = "sync_hw", alias = "ch7_hw")]
     Synced {
         offset_us: f64,
         time_scale_us_per_sample: f64,

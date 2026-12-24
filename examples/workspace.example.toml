@@ -59,3 +59,7 @@ backend = "sigrok-cli"
 driver = "fx2lafw"
 sample_rate_hz = 24000000
 channels = "D0=CS,D1=SCLK,D2=MOSI,D3=MISO,D4=DRDY,D7=SYNC"
+# Optional: keep a rolling logic watch running so observe/SQL always have
+# fresh digital edges and decoded protocol frames (0/unset = disabled).
+# duration_ms = 900
+# auto_capture_interval_ms = 1000

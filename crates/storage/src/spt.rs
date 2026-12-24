@@ -517,6 +517,40 @@ impl SptStore {
         Ok(collected)
     }
 
+    /// Discover distinct sample `channel_id`s for `endpoint_id` directly from
+    /// the latest persisted Parquet segments (handles legacy `.spt` packages
+    /// whose `meta.sqlite` `channels` table was empty) and backfill `meta`.
+    pub fn discover_channels_in_spt(&self, endpoint_id: &str) -> Result<Vec<String>, BenchError> {
+        let _ = self.flush();
+        let mut sample_segs: Vec<SegmentRecord> = self
+            .meta
+            .list_segments()?
+            .into_iter()
+            .filter(|s| s.kind == "samples")
+            .collect();
+        sample_segs.sort_by_key(|s| s.segment_seq);
+        let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for seg in sample_segs.iter().rev().take(4) {
+            let path = self.dir.join(&seg.file_path);
+            if !path.is_file() {
+                continue;
+            }
+            let _ = for_each_sample(&path, |s| {
+                if s.endpoint_id.0 == endpoint_id {
+                    found.insert(s.channel_id);
+                }
+                Ok(true)
+            });
+            if !found.is_empty() {
+                break;
+            }
+        }
+        for ch in &found {
+            let _ = self.meta.upsert_channel(endpoint_id, ch, None);
+        }
+        Ok(found.into_iter().collect())
+    }
+
     /// Best-effort tail log lines for a device, rebuilt from persisted `events`
     /// payloads (RX only), split on newlines. Used by `observe` when the RAM
     /// ring is empty (e.g. after a daemon restart or hardware disconnect).
@@ -528,6 +562,7 @@ impl SptStore {
         if max_lines == 0 {
             return Ok(Vec::new());
         }
+        let _ = self.flush();
         let prefix = format!("{device_id}.");
         let mut event_segs: Vec<SegmentRecord> = self
             .meta

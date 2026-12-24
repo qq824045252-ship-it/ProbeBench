@@ -99,6 +99,9 @@ pub fn export_table<W: Write>(
         }
     }
     let table = query.table.to_ascii_lowercase();
+    if table == "samples" || table == "events" {
+        store.flush()?;
+    }
     let since = query.since_ns.unwrap_or(i64::MIN);
     let until = query.until_ns.unwrap_or(i64::MAX);
     let mut sink = RowSink { out, bytes: 0 };

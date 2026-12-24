@@ -522,6 +522,38 @@ fn create_parquet_views(
            FROM digital_signal_map GROUP BY device_id\n\
          ) m ON m.device_id = f.device_id;\n",
     );
+    // Per-channel time-domain summary so AI does not have to hand-write
+    // aggregation SQL to check signal range, RMS, or effective sample rate.
+    batch.push_str(
+        "CREATE OR REPLACE VIEW v_channel_stats AS\n\
+         SELECT endpoint_id, channel_id,\n\
+                COUNT(*) AS sample_count,\n\
+                MIN(value) AS min_val,\n\
+                MAX(value) AS max_val,\n\
+                AVG(value) AS avg_val,\n\
+                SQRT(AVG(value * value)) AS rms,\n\
+                MIN(ts_ns) AS first_ts_ns,\n\
+                MAX(ts_ns) AS last_ts_ns,\n\
+                CASE WHEN COUNT(*) > 1 AND MAX(ts_ns) > MIN(ts_ns)\n\
+                     THEN (COUNT(*) - 1) * 1e9 / (MAX(ts_ns) - MIN(ts_ns))\n\
+                     ELSE 0.0 END AS est_hz\n\
+         FROM samples\n\
+         GROUP BY endpoint_id, channel_id;\n",
+    );
+    // Unified reverse-chronological anomaly timeline across gaps, actions, and
+    // flagged protocol frames (e.g. I2C NACK / bus errors).
+    batch.push_str(
+        "CREATE OR REPLACE VIEW v_recent_anomalies AS\n\
+         SELECT ts_ns, kind, source, summary FROM (\n\
+           SELECT start_ts_ns AS ts_ns, 'gap' AS kind, endpoint_id AS source, reason AS summary FROM gaps\n\
+           UNION ALL\n\
+           SELECT ts_ns, 'action' AS kind, device_id AS source, action AS summary FROM action_log\n\
+           UNION ALL\n\
+           SELECT ts_ns, 'protocol' AS kind, device_id AS source, summary FROM protocol_frames\n\
+           WHERE flags_json LIKE '%nack%' OR flags_json LIKE '%err%'\n\
+         )\n\
+         ORDER BY ts_ns DESC;\n",
+    );
 
     conn.execute_batch(&batch)
         .map_err(|e| sql_err("parquet view", e))

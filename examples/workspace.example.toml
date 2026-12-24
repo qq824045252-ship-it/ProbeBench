@@ -9,7 +9,7 @@ disk_free_floor_gb = 5.0
 id = "stm32_l431"
 alias = "STM32L431 主控板"
 role = "主控"
-note = "DAPLink/MicroLink 接 SWD+UART；低功耗调试需开启 HAL_DBGMCU_EnableDBGStopMode()。"
+note = "接线: DAPLink SWD+UART, PA2=SYNC; 协议: SPI Mode 3 (AD7789) / Mode 1 (DAC8563); 期望: 1kHz 正弦, 低功耗需开 HAL_DBGMCU_EnableDBGStopMode()。"
 bind = { usb_serial = "0700000148291a" }
 chip = "STM32L431RCTx"
 elf_path = "./build/stm32_l431.elf"

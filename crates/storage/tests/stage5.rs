@@ -414,3 +414,123 @@ fn recent_sync_anchors_bounds_history_after_reset() {
     assert!(limited.iter().all(|r| r.mcu_us < 2_000_000));
     assert!(limited.windows(2).all(|w| w[0].host_ts_ns <= w[1].host_ts_ns));
 }
+
+#[test]
+fn plan1_export_flushes_hot_tail_and_discovers_legacy_spt_channels() {
+    let dir = tempdir().unwrap();
+    let store = SptStore::open(dir.path().join("legacy.spt"), SptConfig::default()).unwrap();
+    // Append only 4 samples (below 50k flush threshold) and do NOT call flush() or upsert_channel().
+    let samples: Vec<core_model::SamplePoint> = (0..4i64)
+        .map(|i| core_model::SamplePoint {
+            endpoint_id: core_model::EndpointId("dev.uart".into()),
+            channel_id: "ch0".into(),
+            ts_ns: (i + 1) * 1_000_000,
+            value: (i + 1) as f64,
+            flags: 0,
+        })
+        .collect();
+    store.append_samples(&samples).unwrap();
+
+    // export_table must flush hot_tail automatically so live unflushed rows are not missed.
+    let mut buf = Vec::new();
+    let stats = storage::export_table(
+        &store,
+        &storage::ExportQuery {
+            table: "samples".into(),
+            format: "csv".into(),
+            since_ns: None,
+            until_ns: None,
+            limit: None,
+        },
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(stats.rows, 4, "{stats:?}");
+
+    // Even when meta.sqlite channels table was empty, discover_channels_in_spt finds & backfills ch0.
+    assert!(store.meta().list_channels().unwrap().is_empty());
+    let discovered = store.discover_channels_in_spt("dev.uart").unwrap();
+    assert_eq!(discovered, vec!["ch0".to_string()]);
+    let meta_chs: Vec<String> = store
+        .meta()
+        .list_channels()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.endpoint_id == "dev.uart")
+        .map(|c| c.channel_id)
+        .collect();
+    assert_eq!(meta_chs, vec!["ch0".to_string()]);
+}
+
+#[test]
+fn plan2_views_channel_stats_and_recent_anomalies() {
+    let dir = tempdir().unwrap();
+    let store = SptStore::open(dir.path().join("views.spt"), SptConfig::default()).unwrap();
+    let samples = vec![
+        core_model::SamplePoint {
+            endpoint_id: core_model::EndpointId("dev.uart".into()),
+            channel_id: "ch0".into(),
+            ts_ns: 0,
+            value: 3.0,
+            flags: 0,
+        },
+        core_model::SamplePoint {
+            endpoint_id: core_model::EndpointId("dev.uart".into()),
+            channel_id: "ch0".into(),
+            ts_ns: 1_000_000_000,
+            value: 4.0,
+            flags: 0,
+        },
+    ];
+    store.append_samples(&samples).unwrap();
+    store.flush().unwrap();
+
+    let cs = store
+        .query_sql(
+            "SELECT endpoint_id, channel_id, sample_count, min_val, max_val, avg_val, est_hz FROM v_channel_stats",
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(cs.row_count, 1, "{cs:?}");
+    assert_eq!(cs.rows[0][0], json!("dev.uart"));
+    assert_eq!(cs.rows[0][1], json!("ch0"));
+    assert_eq!(cs.rows[0][2], json!(2));
+    assert_eq!(cs.rows[0][3], json!(3.0));
+    assert_eq!(cs.rows[0][4], json!(4.0));
+    assert_eq!(cs.rows[0][5], json!(3.5));
+    assert_eq!(cs.rows[0][6], json!(1.0));
+
+    store.meta().insert_gap("dev.uart", 100, 200, "ring_overrun").unwrap();
+    store
+        .meta()
+        .insert_protocol_frame("dev", "i2c", 300, "I2C W 0x50 NACK", "50", r#"["nack"]"#)
+        .unwrap();
+    store
+        .meta()
+        .insert_protocol_frame("dev", "i2c", 250, "I2C W 0x50 ACK", "50", "[]")
+        .unwrap();
+    store
+        .meta()
+        .insert_action_log(&storage::ActionLogRow {
+            act_id: "act-9".into(),
+            ts_ns: 200,
+            device_id: "dev".into(),
+            action: "tx".into(),
+            params_json: "{}".into(),
+            ref_annotation_id: None,
+            before_summary: None,
+            after_summary: None,
+            state_rev: 1,
+        })
+        .unwrap();
+    let anom = store
+        .query_sql("SELECT ts_ns, kind, source, summary FROM v_recent_anomalies", Some(10))
+        .unwrap();
+    assert_eq!(anom.row_count, 3, "{anom:?}");
+    assert_eq!(anom.rows[0][0], json!(300));
+    assert_eq!(anom.rows[0][1], json!("protocol"));
+    assert_eq!(anom.rows[1][0], json!(200));
+    assert_eq!(anom.rows[1][1], json!("action"));
+    assert_eq!(anom.rows[2][0], json!(100));
+    assert_eq!(anom.rows[2][1], json!("gap"));
+}

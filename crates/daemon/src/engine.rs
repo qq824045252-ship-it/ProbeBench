@@ -232,6 +232,48 @@ fn read_capture_text(path: &Path, what: &str) -> Result<String, BenchError> {
     })
 }
 
+#[derive(Debug, Default)]
+pub struct PortCounters {
+    pub rx_bytes: AtomicU64,
+    pub parsed_samples: AtomicU64,
+    pub dropped_frames: AtomicU64,
+    pub last_rx_ns: AtomicI64,
+}
+
+impl PortCounters {
+    pub fn record_rx(&self, bytes: usize, now_ns: i64) {
+        if bytes > 0 {
+            self.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.last_rx_ns.store(now_ns, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_parsed(&self, samples: usize, dropped: u64) {
+        if samples > 0 {
+            self.parsed_samples.fetch_add(samples as u64, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            self.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self, endpoint_id: &str, now_ns: i64) -> PortPipelineStats {
+        let last = self.last_rx_ns.load(Ordering::Relaxed);
+        let last_rx_age_ms = if last > 0 {
+            Some(((now_ns.saturating_sub(last)).max(0) / 1_000_000) as u64)
+        } else {
+            None
+        };
+        PortPipelineStats {
+            endpoint_id: endpoint_id.to_string(),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            parsed_samples: self.parsed_samples.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            last_rx_age_ms,
+        }
+    }
+}
+
 pub struct PortRuntime {
     pub endpoint_id: String,
     pub device_id: String,
@@ -244,6 +286,7 @@ pub struct PortRuntime {
     pub writer: Arc<WriteQueue>,
     pub decoder: Arc<Mutex<StreamDecoder>>,
     pub sampler: Arc<Mutex<SamplingTracker>>,
+    pub stats: Arc<PortCounters>,
     pub microlink: Option<Arc<Mutex<MicrolinkReplPreset>>>,
 }
 
@@ -341,6 +384,7 @@ struct PortWorker {
     state: StateActor,
     decoder: Arc<Mutex<StreamDecoder>>,
     sampler: Arc<Mutex<SamplingTracker>>,
+    stats: Arc<PortCounters>,
     microlink: Option<Arc<Mutex<MicrolinkReplPreset>>>,
     probe_arbiters: Arc<Mutex<HashMap<String, Arc<ProbeArbiter>>>>,
     probe_backends: Arc<Mutex<HashMap<String, Arc<dyn ProbeBackend>>>>,
@@ -506,6 +550,10 @@ impl PortWorker {
                 let _ = self.store.meta().upsert_channel(&self.endpoint_id, &ch, None);
             }
         }
+        self.stats.record_parsed(
+            persisted_samples.len(),
+            chunk.dirty_frames.saturating_add(chunk.reset_dropped),
+        );
         if !persisted_samples.is_empty() {
             let _ = self.store.append_samples(&persisted_samples);
         }
@@ -627,6 +675,7 @@ impl PortWorker {
                 }
                 Ok(n) => {
                     let now = self.clock.now_ns();
+                    self.stats.record_rx(n, now);
                     let bytes = buf[..n].to_vec();
                     let event = RawEvent {
                         endpoint_id: EndpointId(self.endpoint_id.clone()),
@@ -736,6 +785,7 @@ impl PortWorker {
                             .set_actual_state(&self.endpoint_id, ActualState::Connected);
                     }
                     let now = self.clock.now_ns();
+                    self.stats.record_rx(bytes.len(), now);
                     let event = RawEvent {
                         endpoint_id: EndpointId(self.endpoint_id.clone()),
                         ts_ns: now,
@@ -1058,6 +1108,7 @@ impl WorkspaceRuntime {
         } else {
             None
         };
+        let stats = Arc::new(PortCounters::default());
         let rt = Arc::new(PortRuntime {
             endpoint_id: endpoint_id.clone(),
             device_id: dev.id.clone(),
@@ -1070,6 +1121,7 @@ impl WorkspaceRuntime {
             writer: writer.clone(),
             decoder: decoder.clone(),
             sampler: sampler.clone(),
+            stats: stats.clone(),
             microlink: microlink.clone(),
         });
         self.ports
@@ -1092,6 +1144,7 @@ impl WorkspaceRuntime {
             state: self.state.clone(),
             decoder,
             sampler,
+            stats,
             microlink,
             probe_arbiters: self.probe_arbiters.clone(),
             probe_backends: self.probe_backends.clone(),
@@ -1204,12 +1257,24 @@ impl WorkspaceRuntime {
             let ring = self.ring.lock().unwrap();
             ring.channel_ids(&params.endpoint_id)
         };
-        let known_channel = port.channels.iter().any(|c| c == &channel)
+        let mut spt_channels: Vec<String> = Vec::new();
+        let mut known_channel = port.channels.iter().any(|c| c == &channel)
             || ring_channels.iter().any(|c| c == &channel)
             || meta_channels.iter().any(|c| c == &channel);
         if !known_channel {
+            spt_channels = self
+                .store
+                .discover_channels_in_spt(&params.endpoint_id)
+                .unwrap_or_default();
+            known_channel = spt_channels.iter().any(|c| c == &channel);
+        }
+        if !known_channel {
             let mut available: Vec<String> = port.channels.clone();
-            for c in ring_channels.iter().chain(meta_channels.iter()) {
+            for c in ring_channels
+                .iter()
+                .chain(meta_channels.iter())
+                .chain(spt_channels.iter())
+            {
                 if !available.iter().any(|x| x == c) {
                     available.push(c.clone());
                 }
@@ -1936,10 +2001,12 @@ impl WorkspaceRuntime {
         let snap = self.state.snapshot();
         let port_rt: Vec<Arc<PortRuntime>> = self.ports.lock().unwrap().values().cloned().collect();
         let mut quality_by_ep: HashMap<String, (SamplingQuality, bool)> = HashMap::new();
+        let mut stats_by_ep: HashMap<String, PortPipelineStats> = HashMap::new();
         for p in &port_rt {
             if let Ok(s) = p.sampler.lock() {
                 quality_by_ep.insert(p.endpoint_id.clone(), (s.quality(), s.has_data()));
             }
+            stats_by_ep.insert(p.endpoint_id.clone(), p.stats.snapshot(&p.endpoint_id, now_ns));
         }
         let ring = self.ring.lock().unwrap();
         let configured_endpoints: Vec<String> = cfg
@@ -2075,10 +2142,20 @@ impl WorkspaceRuntime {
             } else {
                 fold_logs(&entries, max_log_lines)
             };
+            let ports: Vec<PortPipelineStats> = dev
+                .ports
+                .iter()
+                .filter_map(|p| {
+                    let ep = format!("{}.{}", dev.id, p.port_id);
+                    stats_by_ep.get(&ep).cloned()
+                })
+                .filter(|st| st.rx_bytes > 0 || st.parsed_samples > 0 || st.dropped_frames > 0)
+                .collect();
             devices.push(DeviceSummary {
                 device_id: dev.id.clone(),
                 alias: dev.display_alias().to_string(),
                 note: dev.note.clone(),
+                ports,
                 anomalies,
                 logs,
             });

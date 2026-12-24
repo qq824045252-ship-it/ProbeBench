@@ -215,11 +215,26 @@ pub struct DigitalEdgeSummary {
     pub sync_residual_us: Option<f64>,
 }
 
+/// Compact per-port pipeline counters surfaced in `ObserveSummary` so an AI
+/// can immediately distinguish "no RX bytes" vs "parser dropped all frames"
+/// vs "healthy stream".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortPipelineStats {
+    pub endpoint_id: String,
+    pub rx_bytes: u64,
+    pub parsed_samples: u64,
+    pub dropped_frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_rx_age_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub device_id: String,
     pub alias: String,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortPipelineStats>,
     pub anomalies: Vec<String>,
     pub logs: Vec<String>,
 }
@@ -344,18 +359,13 @@ impl ObserveSummary {
                 None => break,
             }
         }
-        // Watch/history hints are orientation metadata: drop them next.
+        // Watch metadata is secondary to live/offline orientation: drop it before logs.
         if size(self) > max_bytes && self.logic_watch.is_some() {
             self.logic_watch = None;
         }
-        if size(self) > max_bytes && self.history.is_some() {
-            self.history = None;
-        }
-        if size(self) > max_bytes && self.offline_hint.is_some() {
-            self.offline_hint = None;
-        }
 
-        // Pass 1: drop folded logs from the tail across devices in round-robin.
+        // Pass 1: drop folded logs from the tail across devices in round-robin
+        // BEFORE dropping offline/history orientation hints.
         while size(self) > max_bytes {
             let mut dropped = false;
             for i in 0..self.devices.len() {
@@ -371,11 +381,25 @@ impl ObserveSummary {
             }
         }
 
-        // Pass 2: drop manual notes if still over budget.
+        // Pass 2: drop manual notes, then port counters, then history/offline hints.
         for i in 0..self.devices.len() {
             if self.devices[i].note.take().is_some() && size(self) <= max_bytes {
                 return;
             }
+        }
+        for i in 0..self.devices.len() {
+            if !self.devices[i].ports.is_empty() {
+                self.devices[i].ports.clear();
+                if size(self) <= max_bytes {
+                    return;
+                }
+            }
+        }
+        if size(self) > max_bytes && self.history.is_some() {
+            self.history = None;
+        }
+        if size(self) > max_bytes && self.offline_hint.is_some() {
+            self.offline_hint = None;
         }
 
         // Pass 3: keep at least one anomaly per device before trimming tail anomalies.
@@ -424,6 +448,7 @@ mod tests {
                 device_id: "d1".into(),
                 alias: "MCU1".into(),
                 note: None,
+                ports: Vec::new(),
                 anomalies: vec!["ERR: SPI timeout".into()],
                 logs: vec!["boot ok".into()],
             }],
@@ -464,6 +489,7 @@ mod tests {
                     device_id: "d1".into(),
                     alias: "MCU1".into(),
                     note: Some("note".repeat(40)),
+                    ports: Vec::new(),
                     anomalies: vec!["ERR: SPI timeout".into()],
                     logs: (0..40).map(|i| format!("heartbeat line {i} padding padding")).collect(),
                 },
@@ -471,6 +497,7 @@ mod tests {
                     device_id: "d2".into(),
                     alias: "MCU2".into(),
                     note: None,
+                    ports: Vec::new(),
                     anomalies: vec!["SPIKE: +2.4V".into()],
                     logs: (0..40).map(|i| format!("status ok {i} padding padding")).collect(),
                 },
@@ -489,6 +516,47 @@ mod tests {
         assert!(serde_json::to_vec(&s).unwrap().len() <= OBSERVE_MAX_BYTES);
         assert_eq!(s.devices[0].anomalies[0], "ERR: SPI timeout");
         assert_eq!(s.devices[1].anomalies[0], "SPIKE: +2.4V");
+    }
+
+    #[test]
+    fn observe_budget_keeps_history_and_offline_hint_over_logs() {
+        let mut s = ObserveSummary {
+            state_rev: 2,
+            focus_window: "last 10.0s".into(),
+            devices: vec![DeviceSummary {
+                device_id: "d1".into(),
+                alias: "MCU1".into(),
+                note: None,
+                ports: Vec::new(),
+                anomalies: Vec::new(),
+                logs: (0..40)
+                    .map(|i| format!("offline tail log line {i} padding padding padding"))
+                    .collect(),
+            }],
+            spectral_hints: None,
+            digital_edges: None,
+            sync: None,
+            logic_watch: None,
+            history: Some(HistoryHint {
+                samples: 136_000,
+                events: 4_000,
+                protocol_frames: 20,
+                sync_anchors: 100,
+                action_log: 3,
+                segments: 12,
+                last_ts_ns: Some(9_000_000_000),
+                ring_empty: true,
+            }),
+            hardware: Some("offline".into()),
+            offline_hint: Some("hardware offline; .spt history: bench_sql / bench_spectrum / export".into()),
+            truncated: false,
+        };
+        s.enforce_budget(OBSERVE_MAX_BYTES);
+        assert!(s.truncated);
+        assert!(serde_json::to_vec(&s).unwrap().len() <= OBSERVE_MAX_BYTES);
+        assert!(s.history.is_some());
+        assert!(s.offline_hint.is_some());
+        assert!(s.devices[0].logs.len() < 40);
     }
 
     #[test]

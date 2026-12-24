@@ -3,6 +3,8 @@
 AI-First, Linux-first multi-device embedded debugging & high-order spectrum workbench.
 Built strictly from `docs/EmbeddedBench-Architecture.md` (**v1.0 Frozen Baseline**).
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 ## Stage Status
 
 - **Stage 0 — Frozen contracts (green)**: `core-model` types/`ErrorCode`/`ObserveSummary` 1.5 KB budget/anchor alignment, `storage` DDL + `hot_tail` CRC framing, 5 primitive JSON Schemas, `pty` fixture.
@@ -93,3 +95,7 @@ Headless human override: `emb ctl lock|unlock` toggles `LOCKED_BY_HUMAN`; `emb c
 - Daemon realtime path is stress-tested at 200k samples/s ingest (hot-tail + Parquet + MinMax + SQL query).
 - `bench_sql` runs in a sandboxed in-memory DuckDB: external access disabled, only `.spt/segments/` allowed for Parquet views/absolute reads, extension auto-install/autoload disabled, and `lock_configuration=true` before user SQL (no keyword blacklist false positives).
 - See `examples/workspace.example.toml` for a starter config covering **STM32L431** (SWD/RTT/VOFA+), **ESP32-S31** (USB-Serial/JTAG), and **WeAct Logic Analyzer V1** (`fx2lafw`).
+
+## License
+
+EmbeddedBench is open source software released under the [MIT License](LICENSE).

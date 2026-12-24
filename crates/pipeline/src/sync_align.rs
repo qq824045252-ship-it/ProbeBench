@@ -168,59 +168,68 @@ pub fn align_ch7_with_rtt(
     let nominal_us_per_sample = 1_000_000.0 / nominal_sample_rate_hz;
     let mut best: Option<(usize, f64, f64, f64, f64)> = None; // (matched, max_res, rms, offset, scale)
 
-    for start_a in 0..anchors.len() {
-        if (anchors[start_a].seq % 4 == 0) != pulses[0].is_wide {
-            continue;
-        }
-        let mut pairs: Vec<(f64, f64)> = Vec::new();
-        pairs.push((pulses[0].rise_sample as f64, anchors[start_a].mcu_us as f64));
-
-        let mut a_cursor = start_a + 1;
-        for p in &pulses[1..] {
-            let est_dt_us =
-                ((p.rise_sample - pulses[0].rise_sample) as f64) * nominal_us_per_sample;
-            let target_us = anchors[start_a].mcu_us as f64 + est_dt_us;
-            let tol_us = (est_dt_us * 0.02).max(500.0);
-
-            while a_cursor < anchors.len()
-                && (anchors[a_cursor].mcu_us as f64) < target_us - tol_us
-            {
-                a_cursor += 1;
+    // Logic capture and RTT/UART capture may start at different times, so the
+    // first observed pulse does not necessarily correspond to the first anchor.
+    // Try every pulse as the starting point (bounded to keep search cheap).
+    let max_skip = pulses.len().min(64);
+    for p0 in 0..max_skip {
+        let first_pulse = &pulses[p0];
+        for start_a in 0..anchors.len() {
+            if (anchors[start_a].seq % 4 == 0) != first_pulse.is_wide {
+                continue;
             }
-            if a_cursor < anchors.len() {
-                let cand = anchors[a_cursor];
-                let diff = ((cand.mcu_us as f64) - target_us).abs();
-                // Also require sequential mcu_us ordering in matched pairs
-                if diff <= tol_us && ((cand.seq % 4 == 0) == p.is_wide) {
-                    pairs.push((p.rise_sample as f64, cand.mcu_us as f64));
+            let mut pairs: Vec<(f64, f64)> = Vec::new();
+            pairs.push((
+                first_pulse.rise_sample as f64,
+                anchors[start_a].mcu_us as f64,
+            ));
+
+            let mut a_cursor = start_a + 1;
+            for p in &pulses[p0 + 1..] {
+                let est_dt_us =
+                    ((p.rise_sample - first_pulse.rise_sample) as f64) * nominal_us_per_sample;
+                let target_us = anchors[start_a].mcu_us as f64 + est_dt_us;
+                // Tight tolerance: the 4-beat period is ~200ms and anchors are
+                // ~200ms apart, so a wide 2% window would match the wrong beat.
+                let tol_us = (est_dt_us * 0.001).max(500.0);
+
+                while a_cursor < anchors.len()
+                    && (anchors[a_cursor].mcu_us as f64) < target_us - tol_us
+                {
                     a_cursor += 1;
                 }
-            }
-        }
-
-        if pairs.len() < 2 {
-            continue;
-        }
-        if let Some((offset_us, scale, max_res, rms)) = ols_fit(&pairs) {
-            // Reject implausible crystal skew (> 5000 ppm).
-            let rel_err = (scale - nominal_us_per_sample).abs() / nominal_us_per_sample;
-            if rel_err > 0.005 {
-                continue;
-            }
-            // Reject fits that contradict anchor sequence ordering relative to
-            // the pulse ordering (e.g. matched anchors with decreasing mcu_us).
-            let ordered = pairs.windows(2).all(|w| w[1].1 >= w[0].1);
-            if !ordered {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((b_n, b_max, ..)) => {
-                    pairs.len() > b_n || (pairs.len() == b_n && max_res < b_max)
+                if a_cursor < anchors.len() {
+                    let cand = anchors[a_cursor];
+                    let diff = ((cand.mcu_us as f64) - target_us).abs();
+                    if diff <= tol_us && ((cand.seq % 4 == 0) == p.is_wide) {
+                        pairs.push((p.rise_sample as f64, cand.mcu_us as f64));
+                        a_cursor += 1;
+                    }
                 }
-            };
-            if better {
-                best = Some((pairs.len(), max_res, rms, offset_us, scale));
+            }
+
+            if pairs.len() < 2 {
+                continue;
+            }
+            if let Some((offset_us, scale, max_res, rms)) = ols_fit(&pairs) {
+                // Reject implausible crystal skew (> 5000 ppm).
+                let rel_err = (scale - nominal_us_per_sample).abs() / nominal_us_per_sample;
+                if rel_err > 0.005 {
+                    continue;
+                }
+                let ordered = pairs.windows(2).all(|w| w[1].1 >= w[0].1);
+                if !ordered {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((b_n, b_max, ..)) => {
+                        pairs.len() > b_n || (pairs.len() == b_n && max_res < b_max)
+                    }
+                };
+                if better {
+                    best = Some((pairs.len(), max_res, rms, offset_us, scale));
+                }
             }
         }
     }
@@ -443,5 +452,102 @@ mod tests {
             r2,
             SyncAlignmentResult::FallbackAsof { ref reason_code, .. } if reason_code == "INSUFFICIENT_ANCHORS"
         ));
+    }
+
+    /// Regression from a real fx2lafw + STM32H743 capture: the logic capture and
+    /// the UART capture start at different times, so the first observed pulse
+    /// does not correspond to the first observed anchor. 1 MHz nominal clock.
+    #[test]
+    fn aligns_real_capture_with_midstream_start() {
+        let anchors_plain: &[(u32, u64)] = &[
+            (1390, 284410719),
+            (1391, 284611719),
+            (1392, 284812719),
+            (1393, 285022719),
+            (1394, 285223719),
+            (1395, 285424719),
+            (1396, 285625719),
+            (1397, 285826719),
+            (1398, 286036719),
+            (1399, 286237719),
+            (1400, 286438719),
+            (1401, 286639719),
+            (1402, 286840719),
+            (1403, 287050719),
+            (1404, 287251719),
+            (1405, 287452719),
+            (1406, 287653719),
+            (1407, 287854719),
+            (1408, 288064719),
+            (1409, 288265719),
+            (1410, 288466719),
+            (1411, 288667719),
+            (1412, 288868719),
+            (1413, 289078719),
+            (1414, 289279719),
+            (1415, 289480719),
+            (1416, 289681719),
+            (1417, 289882719),
+            (1418, 290092719),
+            (1419, 290293719)
+        ];
+        let anchors: Vec<RttSyncAnchor> = anchors_plain
+            .iter()
+            .map(|&(seq, mcu_us)| RttSyncAnchor { seq, mcu_us })
+            .collect();
+        // (rise_sample, width_us) as seen by the logic analyzer at 1 MHz.
+        let raw_pulses: &[(u64, f64)] = &[
+            (157254, 5.0),
+            (358250, 5.0),
+            (568246, 20.0),
+            (769242, 5.0),
+            (970238, 5.0),
+            (1171234, 5.0),
+            (1372230, 20.0),
+            (1582226, 5.0),
+            (1783222, 5.0),
+            (1984218, 5.0),
+            (2185214, 19.0),
+            (2386209, 5.0),
+            (2596205, 5.0),
+            (2797201, 5.0),
+            (2998197, 20.0),
+            (3199193, 5.0),
+            (3400189, 5.0),
+            (3610185, 5.0),
+            (3811181, 20.0),
+            (4012177, 5.0),
+            (4213173, 5.0),
+            (4414169, 5.0),
+            (4624165, 19.0),
+            (4825161, 4.0)
+        ];
+        let pulses: Vec<LogicPulse> = raw_pulses
+            .iter()
+            .map(|&(rise_sample, width_us)| LogicPulse {
+                rise_sample,
+                width_us,
+                is_wide: width_us >= 12.0,
+            })
+            .collect();
+        let res = align_ch7_with_rtt(&pulses, &anchors, 1_000_000.0);
+        match &res {
+            SyncAlignmentResult::Synced {
+                offset_us,
+                time_scale_us_per_sample,
+                matched_anchors,
+                max_residual_us,
+                ..
+            } => {
+                assert!(*matched_anchors >= 10, "matched {matched_anchors}");
+                assert!(*max_residual_us < 1.0, "residual {max_residual_us}");
+                assert!(
+                    (*time_scale_us_per_sample - 1.0).abs() < 0.001,
+                    "scale {time_scale_us_per_sample}"
+                );
+                assert!((*offset_us - 283_440_461.55).abs() < 50.0, "offset {offset_us}");
+            }
+            other => panic!("expected synced on real capture, got {other:?}"),
+        }
     }
 }

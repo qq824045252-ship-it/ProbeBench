@@ -930,6 +930,21 @@ impl WorkspaceRuntime {
             discovery_roots: roots,
             transport_factory: factory,
         });
+        // Clean up stale capture artifacts left behind by a hard-killed (kill -9)
+        // daemon: the in-flight LogicCaptureGuard never ran its Drop.
+        let tmp_dir = rt.store.dir().join("logic_tmp");
+        if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".vcd") || name.ends_with(".stderr.log") {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
         rt.start_all();
         Ok(rt)
     }
@@ -1881,6 +1896,20 @@ impl WorkspaceRuntime {
                 edge.sync_residual_us = status.residual_us;
             }
         }
+        let sync: Vec<core_model::SyncSummary> = self
+            .sync_status
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dev, st)| core_model::SyncSummary {
+                device_id: dev.clone(),
+                mode: st.mode.clone(),
+                residual_us: st.residual_us,
+                anchors: st.matched_anchors,
+                reason_code: st.reason_code.clone(),
+            })
+            .collect();
+        let sync = if sync.is_empty() { None } else { Some(sync) };
         let digital_edges = if digital_edges.is_empty() {
             None
         } else {
@@ -1892,6 +1921,7 @@ impl WorkspaceRuntime {
             devices,
             spectral_hints,
             digital_edges,
+            sync,
             truncated: false,
         };
         summary.enforce_budget(OBSERVE_MAX_BYTES);

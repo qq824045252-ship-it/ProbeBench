@@ -958,6 +958,16 @@ fn control_capture_logic_is_read_only_and_syncs_pa2() {
     // PA2 sync anchors are persisted and queryable via SQL.
     let n = rt.sql("SELECT count(*) AS n FROM sync_anchors", 10).unwrap();
     assert_eq!(n.rows[0][0], json!(8), "{n:?}");
+
+    // Observe exposes compact sync health so the AI can judge trustworthiness.
+    let summary = rt.observe(None, 10.0);
+    let sync = summary.sync.as_ref().expect("sync health in observe");
+    assert_eq!(sync[0].device_id, "dev", "{sync:?}");
+    assert_eq!(sync[0].mode, "ch7_hw", "{sync:?}");
+    assert!(sync[0].residual_us.unwrap() < 1.0, "{sync:?}");
+    assert!(sync[0].anchors.unwrap() >= 2, "{sync:?}");
+    let encoded = serde_json::to_vec(&summary).unwrap();
+    assert!(encoded.len() <= OBSERVE_MAX_BYTES, "{} bytes", encoded.len());
     // Action log must not contain a write operation for read-only capture.
     assert!(rt
         .action_log()
@@ -1012,6 +1022,44 @@ fn capture_logic_auto_extends_when_sync_anchors_insufficient() {
         res["auto_extended_ms"].as_u64().is_some(),
         "expected retry marker: {res}"
     );
+    rt.shutdown();
+}
+
+#[test]
+fn observe_sync_health_reports_reason_code_on_degraded_align() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+    // No SYNC pulses -> fallback with NO_SYNC_PULSE reason.
+    let vcd_path = dir.path().join("nosync.vcd");
+    std::fs::write(
+        &vcd_path,
+        "$timescale 1 us $end\n$scope module top $end\n$var wire 1 ! TXD $end\n$var wire 1 \" SYNC $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n#10\n1!\n#20\n0!\n",
+    )
+    .unwrap();
+    rt.control(
+        "import_vcd",
+        Some("dev"),
+        json!({
+            "path": vcd_path.to_str().unwrap(),
+            "sample_rate_hz": 1_000_000.0,
+            "channels": "D0=TXD,D1=SYNC"
+        }),
+    )
+    .unwrap();
+    let summary = rt.observe(None, 10.0);
+    let sync = summary.sync.as_ref().expect("sync health present");
+    assert_eq!(sync[0].mode, "asof_fallback", "{sync:?}");
+    assert_eq!(sync[0].reason_code.as_deref(), Some("NO_SYNC_PULSE"), "{sync:?}");
+    assert!(sync[0].residual_us.is_none(), "{sync:?}");
     rt.shutdown();
 }
 
@@ -1175,4 +1223,79 @@ fn mcp_proxies_to_running_daemon_and_sees_shared_state() {
 
     let _ = daemon.kill();
     let _ = daemon.wait();
+}
+
+#[test]
+fn stale_logic_tmp_is_cleaned_on_runtime_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let tmp = dir.path().join("workspace.spt").join("logic_tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("ctl-1.vcd"), b"stale vcd").unwrap();
+    std::fs::write(tmp.join("ctl-1.stderr.log"), b"stale log").unwrap();
+
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    let mut leftover: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    leftover.sort();
+    assert!(leftover.is_empty(), "stale capture files not cleaned: {leftover:?}");
+    rt.shutdown();
+}
+
+
+#[test]
+fn v_frame_pins_joins_protocol_frames_with_pin_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let vcd_path = dir.path().join("capture.vcd");
+    std::fs::write(&vcd_path, spi_vcd(0xA5, 0x5A)).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+    rt.control(
+        "import_vcd",
+        Some("dev"),
+        json!({
+            "path": vcd_path.to_str().unwrap(),
+            "anchor_ns": 0,
+            "time_offset_ns": 1_000_000
+        }),
+    )
+    .unwrap();
+
+    let res = rt
+        .sql(
+            "SELECT protocol, summary, mask, signal_map_json FROM v_frame_pins ORDER BY ts_ns",
+            10,
+        )
+        .expect("v_frame_pins query");
+    assert!(res.row_count >= 1, "{res:?}");
+    assert_eq!(res.rows[0][0], json!("spi"), "{res:?}");
+    assert!(
+        res.rows[0][1].as_str().unwrap().contains("MOSI=0xA5"),
+        "{res:?}"
+    );
+    assert!(res.rows[0][2].as_u64().is_some(), "pin mask missing: {res:?}");
+    assert!(
+        res.rows[0][3].as_str().unwrap().contains("SCLK"),
+        "signal map missing: {res:?}"
+    );
+    rt.shutdown();
 }

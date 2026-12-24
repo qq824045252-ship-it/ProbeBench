@@ -383,6 +383,26 @@ fn create_parquet_views(
                 p.mask\n\
          FROM digital p JOIN mem_device_align d ON p.device_id = d.device_id;\n",
     );
+    // AI diagnostic timeline: decoded protocol frames joined with the nearest
+    // aligned digital sample (pin levels at that instant). One query answers
+    // "what was the bus doing and what were the pins at this moment".
+    batch.push_str(
+        "CREATE OR REPLACE VIEW v_frame_pins AS\n\
+         SELECT f.device_id, f.protocol, f.ts_ns, f.summary, f.bytes_hex,\n\
+                a.aligned_ts_ns, a.mask,\n\
+                COALESCE(m.signal_map_json, '{}') AS signal_map_json\n\
+         FROM protocol_frames f\n\
+         LEFT JOIN LATERAL (\n\
+           SELECT aligned_ts_ns, mask FROM v_digital_aligned d\n\
+           WHERE d.device_id = f.device_id AND d.aligned_ts_ns <= f.ts_ns\n\
+           ORDER BY d.aligned_ts_ns DESC LIMIT 1\n\
+         ) a ON TRUE\n\
+         LEFT JOIN (\n\
+           SELECT device_id,\n\
+                  to_json(map_from_entries(list(struct_pack(bit_index := bit_index, signal_name := signal_name)))) AS signal_map_json\n\
+           FROM digital_signal_map GROUP BY device_id\n\
+         ) m ON m.device_id = f.device_id;\n",
+    );
 
     conn.execute_batch(&batch)
         .map_err(|e| sql_err("parquet view", e))

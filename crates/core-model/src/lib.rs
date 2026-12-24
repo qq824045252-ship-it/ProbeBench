@@ -224,6 +224,21 @@ pub struct DeviceSummary {
     pub logs: Vec<String>,
 }
 
+/// Compact hardware-sync health for one device (PA2 SYNC alignment).
+/// `mode=ch7_hw` means hardware aligned; otherwise `reason_code` explains the
+/// quality degradation so the AI does not trust aliased timestamps blindly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSummary {
+    pub device_id: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
 /// Frozen `bench_observe` top-level response contract (< 1.5 KB target).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveSummary {
@@ -234,6 +249,8 @@ pub struct ObserveSummary {
     pub spectral_hints: Option<Vec<SpectralHint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digital_edges: Option<Vec<DigitalEdgeSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<Vec<SyncSummary>>,
     pub truncated: bool,
 }
 
@@ -267,6 +284,19 @@ impl ObserveSummary {
                 }
                 Some(_) => {
                     self.spectral_hints = None;
+                }
+                None => break,
+            }
+        }
+        // Sync health is a quality warning: drop it only after hints/edges and
+        // before logs so anomalies/notes still win the budget.
+        while size(self) > max_bytes && self.sync.is_some() {
+            match self.sync.as_mut() {
+                Some(items) if !items.is_empty() => {
+                    items.pop();
+                }
+                Some(_) => {
+                    self.sync = None;
                 }
                 None => break,
             }
@@ -355,6 +385,7 @@ mod tests {
                     .collect(),
             ),
             digital_edges: None,
+            sync: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);
@@ -389,6 +420,7 @@ mod tests {
             ],
             spectral_hints: None,
             digital_edges: None,
+            sync: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);

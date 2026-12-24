@@ -1,5 +1,5 @@
-//! Stage 5 CH7 hardware sync alignment: parse RTT `@SYNC seq=... us=...`
-//! anchors, extract wide/narrow CH7 pulses from logic transitions, phase-lock
+//! Stage 5 hardware sync alignment: parse RTT `@SYNC seq=... us=...`
+//! anchors, extract wide/narrow sync pulses from logic transitions, phase-lock
 //! on the 4-beat wide/narrow pattern and least-squares fit the logic analyzer
 //! sample clock to the MCU microsecond timebase (`< 1 us` residual gate).
 
@@ -94,7 +94,7 @@ pub fn parse_rtt_sync_lines(lines: &[String]) -> Vec<RttSyncAnchor> {
     anchors
 }
 
-/// Extract valid sync pulses from CH7 transitions `(sample_idx, high)`.
+/// Extract valid sync pulses from the sync-channel transitions `(sample_idx, high)`.
 ///
 /// Filters glitches `< 2 us` and stuck-high `> 80 us`. Pulses `>= 12 us` are
 /// wide (`seq % 4 == 0`, nominally 20 us); shorter valid pulses are narrow
@@ -126,7 +126,7 @@ pub fn extract_ch7_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<Log
     out
 }
 
-/// Align CH7 physical pulses with RTT `@SYNC` anchors.
+/// Align hardware sync pulses (e.g. PA2 -> analyzer SYNC channel) with RTT `@SYNC` anchors.
 ///
 /// Searches all valid 4-beat phases for the first pulse, matches anchors
 /// forward with a tolerance window based on nominal sample rate and crystal
@@ -141,8 +141,8 @@ pub fn align_ch7_with_rtt(
         return SyncAlignmentResult::FallbackAsof {
             reason_code: "NO_SYNC_PULSE".into(),
             suggested_action:
-                "将 WeAct CH7 飞线接至 MCU SYNC GPIO (PA2) 并共地，以启用 <1us 硬件对齐".into(),
-            detail: "CH7 未检测到有效同步脉冲，已降级为 Stage 2 ASOF JOIN (<200ms)".into(),
+                "将 MCU SYNC GPIO (PA2) 飞线接至逻辑分析仪的 SYNC 通道（命名为 SYNC，或用 D7/CH7）并共地，以启用 <1us 硬件对齐".into(),
+            detail: "SYNC 通道未检测到有效同步脉冲，已降级为 Stage 2 ASOF JOIN (<200ms)".into(),
         };
     }
     if pulses.len() < 2 || anchors.len() < 2 {
@@ -245,7 +245,7 @@ pub fn align_ch7_with_rtt(
             reason_code: "SYNC_PHASE_MISMATCH".into(),
             suggested_action:
                 "确认固件输出 @SYNC seq/us 格式且每 4 拍输出 20us 宽脉冲".into(),
-            detail: "CH7 脉冲与 RTT @SYNC 序列无法建立有效相位匹配".into(),
+            detail: "SYNC 脉冲与 RTT @SYNC 序列无法建立有效相位匹配".into(),
         },
     }
 }
@@ -283,8 +283,8 @@ fn ols_fit(pairs: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     Some((offset, scale, max_res, rms))
 }
 
-/// Extract CH7 pulses directly from multi-channel digital transitions.
-/// `sync_bit` is the bank bit index wired to CH7.
+/// Extract sync pulses directly from multi-channel digital transitions.
+/// `sync_bit` is the bank bit index wired to the analyzer SYNC channel.
 pub fn extract_pulses_from_transitions(
     transitions: &[(i64, u64)],
     sync_bit: u8,

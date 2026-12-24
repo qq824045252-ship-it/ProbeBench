@@ -32,7 +32,7 @@ DEFAULT_EMB = os.path.expanduser("~/.local/bin/emb")
 def run_emb(emb: str, workspace: str, args: list[str]) -> tuple[int, dict, float]:
     t0 = time.monotonic()
     proc = subprocess.run(
-        [emb, "--workspace", workspace, *args],
+        [emb, *args, "--workspace", workspace],
         capture_output=True,
         text=True,
         timeout=30,
@@ -56,7 +56,7 @@ def main() -> int:
 
     # 1. observe
     rc, obs, ms = run_emb(args.emb, args.workspace, ["observe"])
-    obs_bytes = len(json.dumps(obs).encode("utf-8"))
+    obs_bytes = len(json.dumps(obs, separators=(",", ":")).encode("utf-8"))
     ok_obs = rc == 0 and obs_bytes <= 1536 and obs.get("history") is not None
     checks.append((
         "observe_offline_budget",

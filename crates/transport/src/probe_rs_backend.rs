@@ -56,6 +56,25 @@ impl ProbeRsBackend {
             TargetSelector::Unspecified(chip.to_string())
         }
     }
+
+    /// Attach with a short backoff: right after a reset the probe/USB link can
+    /// be busy or mid re-enumeration, which made the first attach fail.
+    fn attach_with_retry(selector: TargetSelector) -> Result<Session, BenchError> {
+        const DELAYS_MS: [u64; 4] = [60, 120, 250, 500];
+        let mut last_err = None;
+        for attempt in 0..=DELAYS_MS.len() {
+            match Session::auto_attach(selector.clone(), SessionConfig::default()) {
+                Ok(sess) => return Ok(sess),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < DELAYS_MS.len() {
+                        std::thread::sleep(Duration::from_millis(DELAYS_MS[attempt]));
+                    }
+                }
+            }
+        }
+        Err(Self::map_err("attach", last_err.unwrap()))
+    }
 }
 
 impl ProbeBackend for ProbeRsBackend {
@@ -72,9 +91,7 @@ impl ProbeBackend for ProbeRsBackend {
         } = &mut *inner;
         if session.is_none() {
             let selector = Self::selector(chip);
-            let attached = Session::auto_attach(selector, SessionConfig::default())
-                .map_err(|e| Self::map_err("attach", e))?;
-            *session = Some(attached);
+            *session = Some(Self::attach_with_retry(selector)?);
         }
         let sess = session.as_mut().unwrap();
         download_file(sess, elf_path, ElfLoader(ElfOptions::default()))
@@ -99,11 +116,11 @@ impl ProbeBackend for ProbeRsBackend {
             rtt_ptr,
         } = &mut *inner;
         *rtt_ptr = None;
+        // After a reset the SWD link may need a moment before the core can be
+        // re-attached; drop the stale session so attach_with_retry reconnects.
         if session.is_none() {
             let selector = Self::selector(chip);
-            let attached = Session::auto_attach(selector, SessionConfig::default())
-                .map_err(|e| Self::map_err("attach", e))?;
-            *session = Some(attached);
+            *session = Some(Self::attach_with_retry(selector)?);
         }
         let sess = session.as_mut().unwrap();
         let mut core = sess.core(0).map_err(|e| Self::map_err("reset", e))?;
@@ -123,9 +140,7 @@ impl ProbeBackend for ProbeRsBackend {
                 } = &mut *inner;
                 if session.is_none() {
                     let selector = Self::selector(chip);
-                    let attached = Session::auto_attach(selector, SessionConfig::default())
-                        .map_err(|e| Self::map_err("attach", e))?;
-                    *session = Some(attached);
+                    *session = Some(Self::attach_with_retry(selector)?);
                 }
                 let sess = session.as_mut().unwrap();
                 let mut core = sess.core(0).map_err(|e| Self::map_err("rtt", e))?;
@@ -173,9 +188,7 @@ impl ProbeBackend for ProbeRsBackend {
         inner.session = None;
         inner.rtt_ptr = None;
         let selector = Self::selector(&inner.chip);
-        let attached = Session::auto_attach(selector, SessionConfig::default())
-            .map_err(|e| Self::map_err("attach", e))?;
-        inner.session = Some(attached);
+        inner.session = Some(Self::attach_with_retry(selector)?);
         Ok(())
     }
 }

@@ -378,7 +378,7 @@ fn cmd_act(args: &[String]) -> CliResult {
 fn cmd_ctl(args: &[String]) -> CliResult {
     if args.is_empty() {
         return Err(usage_error(
-            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd|import-csv|lock|unlock|pause|resume",
+            "ctl requires an action: scan|apply-config|update-note|add-annotation|import-vcd|import-csv|capture-logic|lock|unlock|pause|resume",
         ));
     }
     let sub = args[0].as_str();
@@ -399,6 +399,7 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let mut time_scale = None;
     let mut sample_rate_hz = None;
     let mut channels = None;
+    let mut duration_ms = None;
     let mut i = 0;
     while i < rest.len() {
         let (key, inline) = split_flag(&rest[i]);
@@ -461,6 +462,13 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                 )
             }
             "--channels" => channels = Some(next_value(rest, &mut i, inline)?),
+            "--duration-ms" => {
+                duration_ms = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<u64>()
+                        .map_err(|_| usage_error("--duration-ms must be an integer"))?,
+                )
+            }
             other => return Err(usage_error(&format!("unknown ctl flag `{other}`"))),
         }
         i += 1;
@@ -513,6 +521,16 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                 json!({"label": l, "start_ts_ns": s, "end_ts_ns": e}),
                 true,
             )
+        }
+        "capture-logic" => {
+            let mut p = json!({});
+            if let Some(d) = duration_ms {
+                p["duration_ms"] = json!(d);
+            }
+            if let Some(r) = sample_rate_hz {
+                p["sample_rate_hz"] = json!(r as u64);
+            }
+            ("capture_logic", p, true)
         }
         "import-vcd" | "import-csv" => {
             let f = file.ok_or_else(|| usage_error(&format!("{sub} requires --file <path>")))?;
@@ -625,12 +643,14 @@ fn cmd_doctor(args: &[String]) -> CliResult {
 
 fn cmd_mcp(args: &[String]) -> CliResult {
     let mut workspace = None;
+    let mut socket = None;
     let mut grants = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let (key, inline) = split_flag(&args[i]);
         match key {
             "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
             "--grant-tx" => {
                 let v = next_value(args, &mut i, inline)?;
                 grants.push(GrantSpec {
@@ -650,11 +670,32 @@ fn cmd_mcp(args: &[String]) -> CliResult {
         i += 1;
     }
     let ws = resolve_cli_workspace(workspace, false)?;
+    let socket_path = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    // Prefer proxying to the running daemon: opening a second in-process
+    // runtime would fight the daemon for the same serial/probe devices.
+    if daemon::mcp::daemon_reachable(&socket_path) {
+        let dispatcher: std::sync::Arc<dyn daemon::mcp::RpcDispatch> =
+            std::sync::Arc::new(daemon::mcp::IpcProxy {
+                socket: socket_path,
+            });
+        daemon::mcp::serve_stdio_process(dispatcher, ws, grants).map_err(|e| {
+            (
+                1,
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("MCP stdio error: {e}"),
+                    "Retry.",
+                ),
+            )
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let core = DaemonCore::new();
     if let Some(p) = &ws {
         let _ = core.resolve_workspace(Some(p.to_string_lossy().as_ref()));
     }
-    daemon::mcp::serve_stdio_process(core, ws, grants).map_err(|e| {
+    let dispatcher: std::sync::Arc<dyn daemon::mcp::RpcDispatch> = core;
+    daemon::mcp::serve_stdio_process(dispatcher, ws, grants).map_err(|e| {
         (
             1,
             BenchError::new(

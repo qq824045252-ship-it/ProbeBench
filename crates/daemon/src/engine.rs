@@ -159,6 +159,7 @@ struct LogicCaptureGuard {
     lc: LogicCaptureConfig,
     backend_name: String,
     capture_start_ns: i64,
+    duration_ms: u64,
     vcd_path: PathBuf,
     handle: Option<
         JoinHandle<(PathBuf, Result<(), crate::BenchError>)>,
@@ -452,6 +453,16 @@ impl PortWorker {
                 } else {
                     ring.push_log(&self.endpoint_id, now_ns, line.clone());
                 }
+            }
+        }
+        // Persist `@SYNC` anchors so offline re-alignment still works after a
+        // daemon restart (the RAM ring is empty for a fresh process).
+        for line in &chunk.lines {
+            if let Some(anchor) = sync_align::parse_rtt_sync_line(line) {
+                let _ = self
+                    .store
+                    .meta()
+                    .insert_sync_anchor(&self.device_id, anchor.seq, anchor.mcu_us);
             }
         }
         if !persisted_samples.is_empty() {
@@ -884,13 +895,26 @@ impl WorkspaceRuntime {
                 }
             }
         }
+        // Hydrate persisted `@SYNC` anchors into the RAM ring so offline
+        // alignment (import_vcd/import_csv) works right after a restart.
+        let hydrated_ring = {
+            let mut ring = RamRing::new(retention_ns);
+            for dev in &cfg.devices {
+                if let Ok(rows) = store.meta().list_sync_anchors(&dev.id) {
+                    for (seq, mcu_us) in rows {
+                        ring.push_sync_anchor(sync_align::RttSyncAnchor { seq, mcu_us });
+                    }
+                }
+            }
+            ring
+        };
         let rt = Arc::new(Self {
             workspace_path: workspace_path.clone(),
             config: Mutex::new(cfg),
             clock: Arc::new(SessionClock::new()),
             state: StateActor::new(workspace_path.to_string_lossy().to_string()),
             auth: Mutex::new(AuthGuard::default()),
-            ring: Arc::new(Mutex::new(RamRing::new(retention_ns))),
+            ring: Arc::new(Mutex::new(hydrated_ring)),
             store,
             ports: Mutex::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
@@ -1296,6 +1320,127 @@ impl WorkspaceRuntime {
             );
         }
         Ok((stats, decode, anchor_ns, time_offset_ns, time_scale))
+    }
+
+    /// Capture one logic window with the configured backend and ingest it
+    /// (sync-aligned + protocol decoded). Used by `act --with-logic` and the
+    /// read-only `capture_logic` control action.
+    fn capture_logic_window(
+        &self,
+        lc: &LogicCaptureConfig,
+        dev_id: &str,
+        capture_start_ns: i64,
+        duration_ms: u64,
+        tag: &str,
+    ) -> Value {
+        let backend = crate::logic_backend_from_config(lc);
+        let backend_name = backend.backend_name().to_string();
+        if !backend.is_available() {
+            return json!({
+                "backend": backend_name,
+                "error": format!("logic capture backend `{}` is not available", backend_name),
+            });
+        }
+        let tmp_dir = self.store.dir().join("logic_tmp");
+        if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+            return json!({
+                "backend": backend_name,
+                "error": format!("cannot create logic capture directory: {}", e.kind()),
+            });
+        }
+        let vcd_path = tmp_dir.join(format!("{tag}.vcd"));
+        let cap_res = backend.capture_to_vcd(&vcd_path, duration_ms);
+        let result = match cap_res {
+            Err(e) => json!({
+                "backend": backend_name,
+                "error": e.detail,
+            }),
+            Ok(()) => match read_capture_text(&vcd_path, "capture VCD") {
+                Err(e) => json!({
+                    "backend": backend_name,
+                    "error": format!("cannot read capture VCD: {}", e.detail),
+                }),
+                Ok(vcd_text) => {
+                    let channel_map = lc
+                        .channels
+                        .as_deref()
+                        .map(storage::parse_channel_map)
+                        .filter(|m| !m.is_empty());
+                    match storage::parse_vcd(&vcd_text, dev_id, 0, channel_map.as_deref()) {
+                        Err(e) => json!({
+                            "backend": backend_name,
+                            "error": format!("VCD parse failed: {}", e.detail),
+                        }),
+                        Ok(import) => match self.ingest_digital_import_with_sync(
+                            &import,
+                            0,
+                            capture_start_ns,
+                            1.0,
+                            Some(lc.sample_rate_hz.unwrap_or(24_000_000) as f64),
+                        ) {
+                            Err(e) => json!({
+                                "backend": backend_name,
+                                "error": format!("digital import failed: {}", e.detail),
+                            }),
+                            Ok((stats, decode, eff_anchor_ns, eff_offset_ns, eff_scale)) => json!({
+                                "backend": backend_name,
+                                "duration_ms": duration_ms,
+                                "segment_seq": stats.segment_seq,
+                                "transitions": stats.transitions,
+                                "signals": import.signals.iter().map(|(b, n)| json!({"bit": b, "name": n})).collect::<Vec<_>>(),
+                                "spi_words": decode.spi_words,
+                                "i2c_transactions": decode.i2c_transactions,
+                                "uart_bytes": decode.uart_bytes,
+                                "decoded_frames": decode.frames.len(),
+                                "sync": self.sync_status.lock().unwrap().get(dev_id).cloned(),
+                                "frames": decode.frames.iter().take(20).map(|f| json!({
+                                    "protocol": f.protocol,
+                                    "ts_ns": align_ts(f.ts_ns, eff_anchor_ns, eff_offset_ns, eff_scale),
+                                    "summary": f.summary,
+                                })).collect::<Vec<_>>(),
+                            }),
+                        },
+                    }
+                }
+            },
+        };
+        let _ = std::fs::remove_file(&vcd_path);
+        let _ = std::fs::remove_file(vcd_path.with_extension("stderr.log"));
+        result
+    }
+
+    /// Retry a logic window once at double length when the first capture did
+    /// not collect enough `@SYNC` anchors (PA2 period is ~200 ms).
+    fn capture_logic_with_anchor_retry(
+        &self,
+        lc: &LogicCaptureConfig,
+        dev_id: &str,
+        capture_start_ns: i64,
+        duration_ms: u64,
+        tag: &str,
+    ) -> Value {
+        let first = self.capture_logic_window(lc, dev_id, capture_start_ns, duration_ms, tag);
+        let needs_retry = first
+            .get("sync")
+            .and_then(|s| s.get("reason_code"))
+            .and_then(|r| r.as_str())
+            .map(|r| r == "INSUFFICIENT_ANCHORS" || r == "NO_SYNC_PULSE")
+            .unwrap_or(false);
+        if !needs_retry {
+            return first;
+        }
+        let extended = (duration_ms * 2).min(6000).max(duration_ms + 400);
+        let mut retry = self.capture_logic_window(
+            lc,
+            dev_id,
+            self.clock.now_ns(),
+            extended,
+            &format!("{tag}-retry"),
+        );
+        if let Some(obj) = retry.as_object_mut() {
+            obj.insert("auto_extended_ms".into(), json!(extended));
+        }
+        retry
     }
 
     pub fn live_context(&self) -> Value {
@@ -2159,6 +2304,7 @@ impl WorkspaceRuntime {
                 lc,
                 backend_name,
                 capture_start_ns,
+                duration_ms,
                 vcd_path,
                 handle: Some(handle),
             })
@@ -2323,7 +2469,8 @@ impl WorkspaceRuntime {
             let lc = cap.lc.clone();
             let backend_name = cap.backend_name.clone();
             let capture_start_ns = cap.capture_start_ns;
-            let logic_json = match cap.join() {
+            let cap_duration_ms = cap.duration_ms;
+            let mut logic_json = match cap.join() {
                 Some(Ok((vcd_path, Ok(())))) => match read_capture_text(&vcd_path, "capture VCD") {
                     Ok(vcd_text) => {
                         let channel_map = lc
@@ -2384,6 +2531,32 @@ impl WorkspaceRuntime {
                     "error": "logic capture thread was already joined",
                 }),
             };
+            // A reset/mid-stream capture often yields only one PA2 SYNC pulse
+            // (200 ms period); extend the window once rather than reporting a
+            // degraded asof_fallback as the final answer.
+            let needs_retry = logic_json
+                .get("sync")
+                .and_then(|s| s.get("reason_code"))
+                .and_then(|r| r.as_str())
+                .map(|r| r == "INSUFFICIENT_ANCHORS" || r == "NO_SYNC_PULSE")
+                .unwrap_or(false)
+                && logic_json.get("error").is_none();
+            if needs_retry {
+                let extended = (cap_duration_ms * 2).min(6000).max(cap_duration_ms + 400);
+                let mut retry = self.capture_logic_window(
+                    &lc,
+                    &dev.id,
+                    self.clock.now_ns(),
+                    extended,
+                    &format!("{act_id}-retry"),
+                );
+                if let Some(obj) = retry.as_object_mut() {
+                    obj.insert("auto_extended_ms".into(), json!(extended));
+                }
+                if retry.get("error").is_none() {
+                    logic_json = retry;
+                }
+            }
             if let Some(obj) = after.as_object_mut() {
                 obj.insert("logic".into(), logic_json);
             }
@@ -2461,6 +2634,7 @@ impl WorkspaceRuntime {
             "add_annotation" => self.control_add_annotation(device_id, &params),
             "import_vcd" => self.control_import_digital(device_id, &params, true),
             "import_csv" => self.control_import_digital(device_id, &params, false),
+            "capture_logic" => self.control_capture_logic(device_id, &params),
             "lock" => {
                 self.set_human_lock(true);
                 Ok(json!({
@@ -2482,7 +2656,7 @@ impl WorkspaceRuntime {
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown bench_control action `{other}`"),
-                "Use one of: scan, apply_config, import_vcd, import_csv, update_note, add_annotation, lock, unlock, pause, resume.",
+                "Use one of: scan, apply_config, import_vcd, import_csv, capture_logic, update_note, add_annotation, lock, unlock, pause, resume.",
             )),
         }
     }
@@ -2557,6 +2731,69 @@ impl WorkspaceRuntime {
             "ports": endpoints,
             "state": self.state.snapshot(),
         }))
+    }
+
+    /// Read-only logic analyzer capture (never touches MCU state, no grant).
+    fn control_capture_logic(
+        &self,
+        device_id: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, BenchError> {
+        let cfg = self.config.lock().unwrap().clone();
+        let dev_id = device_id
+            .map(|s| s.to_string())
+            .or_else(|| {
+                params
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| {
+                if cfg.devices.len() == 1 {
+                    Some(cfg.devices[0].id.clone())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                invalid_param("capture_logic requires device_id when workspace has multiple devices")
+            })?;
+        let lc = cfg.logic_capture.clone().ok_or_else(|| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                "`capture_logic` requested but workspace.toml has no [logic_capture] section",
+                "Add `[logic_capture] backend = \"sigrok-cli\" ...` to workspace.toml.",
+            )
+        })?;
+        let _guard = self.logic_capture_lock.try_lock().map_err(|_| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                "logic analyzer is busy: another logic capture is in progress",
+                "Wait for the current capture to finish and retry.",
+            )
+        })?;
+        let duration_ms = params
+            .get("duration_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| lc.duration_ms.unwrap_or(700));
+        let mut lc_eff = lc.clone();
+        if let Some(rate) = params.get("sample_rate_hz").and_then(|v| v.as_u64()) {
+            lc_eff.sample_rate_hz = Some(rate);
+        }
+        let tag = format!("ctl-{}", self.clock.now_ns());
+        let mut result = self.capture_logic_with_anchor_retry(
+            &lc_eff,
+            &dev_id,
+            self.clock.now_ns(),
+            duration_ms,
+            &tag,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("action".into(), json!("capture_logic"));
+            obj.insert("device_id".into(), json!(dev_id));
+            obj.insert("read_only".into(), json!(true));
+        }
+        Ok(result)
     }
 
     fn control_import_digital(

@@ -97,7 +97,8 @@ fn main() {
             )
             .ok(),
         };
-        if let Err(e) = mcp::serve_stdio_process(core, ws, grants) {
+        let dispatcher: std::sync::Arc<dyn mcp::RpcDispatch> = core;
+        if let Err(e) = mcp::serve_stdio_process(dispatcher, ws, grants) {
             eprintln!("mcp error: {e}");
             std::process::exit(1);
         }

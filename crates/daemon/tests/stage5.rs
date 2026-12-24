@@ -764,10 +764,18 @@ fn stress_200k_samples_daemon_realtime_path() {
         "ingest too slow: {ingest_elapsed:?}"
     );
 
-    rt.flush_storage().expect("flush storage");
+    // The ring count can reach `n` one chunk before that chunk is persisted,
+    // so flush until the persisted count catches up instead of racing it.
+    let persisted_ok = wait_until(Duration::from_secs(5), || {
+        rt.flush_storage().expect("flush storage");
+        rt.sql("SELECT count(*) AS n FROM samples", 10)
+            .map(|r| r.rows[0][0] == json!(n))
+            .unwrap_or(false)
+    });
     let res = rt
         .sql("SELECT count(*) AS n FROM samples", 10)
         .expect("sql count");
+    assert!(persisted_ok, "persisted samples {} != {}", res.rows[0][0], n);
     assert_eq!(res.rows[0][0], json!(n));
     let summary = rt.observe(None, 10.0);
     let encoded = serde_json::to_vec(&summary).unwrap();
@@ -854,4 +862,317 @@ fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
     assert_eq!(edges[0].sync_mode.as_deref(), Some("ch7_hw"));
     assert!(edges[0].sync_residual_us.unwrap() < 1.0);
     rt.shutdown();
+}
+
+/// Build a VCD with PA2 SYNC pulses (20us wide every 4th beat, else 5us).
+fn sync_vcd(offset_us: f64, scale: f64, anchors: &[(u32, u64)]) -> String {
+    let mut vcd = String::from(
+        "$timescale 1 us $end\n$scope module top $end\n$var wire 1 ! TXD $end\n$var wire 1 \" SYNC $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n",
+    );
+    for (seq, mcu_us) in anchors {
+        let rise = ((*mcu_us as f64 - offset_us) / scale).round() as i64;
+        let width = if seq % 4 == 0 { 20 } else { 5 };
+        vcd.push_str(&format!("#{}\n1\"\n#{}\n0\"\n", rise, rise + width));
+    }
+    vcd.push_str("#1900000\n1!\n#2000000\n0!\n");
+    vcd
+}
+
+/// Fake sigrok that writes scripted outputs in sequence (one per call).
+fn scripted_sigrok(dir: &Path, fixtures: &[std::path::PathBuf]) -> std::path::PathBuf {
+    let counter = dir.join("sigrok-call-count");
+    let script = dir.join("scripted-sigrok-cli");
+    let list = fixtures
+        .iter()
+        .map(|p| format!("'{}'", p.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let content = format!(
+        "#!/bin/sh\n\
+         out=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"--output-file\" ]; then shift; out=\"$1\"; fi\n\
+           shift\n\
+         done\n\
+         n=$(cat '{counter}' 2>/dev/null || echo 0)\n\
+         n=$((n + 1))\n\
+         echo $n > '{counter}'\n\
+         set -- {list}\n\
+         eval \"f=\\${{$n}}\"\n\
+         [ -z \"$f\" ] && f=\"$1\"\n\
+         cp \"$f\" \"$out\"\n\
+         exit 0\n",
+        counter = counter.display(),
+        list = list
+    );
+    std::fs::write(&script, content).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[test]
+fn control_capture_logic_is_read_only_and_syncs_pa2() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let anchors: Vec<(u32, u64)> = (0..8u32)
+        .map(|s| (s, 1_000_000 + s as u64 * 200_000))
+        .collect();
+    let fixture = dir.path().join("sync.vcd");
+    std::fs::write(&fixture, sync_vcd(900_000.0, 1.00002, &anchors)).unwrap();
+    let script = fake_sigrok_script(dir.path(), &fixture);
+    // Sync-named channel D1 (not bit 7) to prove name-based selection.
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        format!(
+            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
+            script.display()
+        )
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let mut rtt_lines = String::new();
+    for (seq, us) in &anchors {
+        rtt_lines.push_str(&format!("@SYNC seq={seq} us={us}\n"));
+    }
+    pty.write_master(rtt_lines.as_bytes()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+
+    // Read-only capture: no grant required, no MCU write.
+    let res = rt
+        .control("capture_logic", Some("dev"), json!({"duration_ms": 40}))
+        .expect("capture_logic control");
+    assert_eq!(res["read_only"], json!(true), "{res}");
+    assert_eq!(res["action"], json!("capture_logic"), "{res}");
+    let sync = &res["sync"];
+    assert_eq!(sync["mode"], json!("ch7_hw"), "{res}");
+    assert!(sync["matched_anchors"].as_u64().unwrap() >= 2, "{res}");
+    assert!(sync["residual_us"].as_f64().unwrap() < 1.0, "{res}");
+
+    // PA2 sync anchors are persisted and queryable via SQL.
+    let n = rt.sql("SELECT count(*) AS n FROM sync_anchors", 10).unwrap();
+    assert_eq!(n.rows[0][0], json!(8), "{n:?}");
+    // Action log must not contain a write operation for read-only capture.
+    assert!(rt
+        .action_log()
+        .iter()
+        .all(|r| r.action != "capture_logic" && r.action != "tx"));
+    rt.shutdown();
+}
+
+#[test]
+fn capture_logic_auto_extends_when_sync_anchors_insufficient() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let anchors: Vec<(u32, u64)> = (0..8u32)
+        .map(|s| (s, 1_000_000 + s as u64 * 200_000))
+        .collect();
+    // First capture has no SYNC pulses (NO_SYNC_PULSE), second is valid.
+    let no_sync = dir.path().join("nosync.vcd");
+    std::fs::write(
+        &no_sync,
+        "$timescale 1 us $end\n$scope module top $end\n$var wire 1 ! TXD $end\n$var wire 1 \" SYNC $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n#10\n1!\n#20\n0!\n",
+    )
+    .unwrap();
+    let good = dir.path().join("good.vcd");
+    std::fs::write(&good, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
+    let script = scripted_sigrok(dir.path(), &[no_sync, good]);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        format!(
+            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
+            script.display()
+        )
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let mut rtt_lines = String::new();
+    for (seq, us) in &anchors {
+        rtt_lines.push_str(&format!("@SYNC seq={seq} us={us}\n"));
+    }
+    pty.write_master(rtt_lines.as_bytes()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+
+    let res = rt
+        .control("capture_logic", Some("dev"), json!({"duration_ms": 40}))
+        .expect("capture_logic with retry");
+    assert_eq!(res["sync"]["mode"], json!("ch7_hw"), "{res}");
+    assert!(
+        res["auto_extended_ms"].as_u64().is_some(),
+        "expected retry marker: {res}"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn sync_anchors_persist_across_restart_for_offline_align() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let anchors: Vec<(u32, u64)> = (0..8u32)
+        .map(|s| (s, 1_000_000 + s as u64 * 200_000))
+        .collect();
+    {
+        let rt = WorkspaceRuntime::open(ws.clone()).unwrap();
+        wait_connected(&rt, &["dev.uart"]);
+        let mut rtt_lines = String::new();
+        for (seq, us) in &anchors {
+            rtt_lines.push_str(&format!("@SYNC seq={seq} us={us}\n"));
+        }
+        pty.write_master(rtt_lines.as_bytes()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+        rt.shutdown();
+    }
+    // Simulate a daemon restart: fresh runtime, RAM ring empty at open.
+    let rt2 = WorkspaceRuntime::open(ws).unwrap();
+    assert_eq!(rt2.sync_anchors().len(), 8, "persisted anchors not hydrated");
+
+    let vcd_path = dir.path().join("offline.vcd");
+    std::fs::write(&vcd_path, sync_vcd(900_000.0, 1.00002, &anchors)).unwrap();
+    let res = rt2
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "sample_rate_hz": 1_000_000.0,
+                "time_offset_ns": 0,
+                "channels": "D0=TXD,D1=SYNC"
+            }),
+        )
+        .expect("offline import after restart");
+    assert_eq!(res["sync"]["mode"], json!("ch7_hw"), "{res}");
+    assert!(res["sync"]["residual_us"].as_f64().unwrap() < 1.0, "{res}");
+    rt2.shutdown();
+}
+
+#[test]
+fn mcp_proxies_to_running_daemon_and_sees_shared_state() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let socket = dir.path().join("embd.sock");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_embd"))
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || socket.exists()));
+
+    // Perform a write via the daemon CLI so the shared action_log has a row.
+    let out = run_emb(
+        &[
+            "act",
+            "--device-id",
+            "dev",
+            "--action",
+            "tx",
+            "--payload",
+            "from-cli\n",
+            "--grant-tx=dev",
+            "--workspace",
+            ws.to_str().unwrap(),
+        ],
+        dir.path(),
+        &socket,
+    );
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // MCP started while daemon runs must proxy to it (not open devices again).
+    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_emb"))
+        .args([
+            "mcp",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--grant-tx=dev",
+        ])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp_child.stdin.take().unwrap();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bench_sql","arguments":{"sql":"SELECT act_id, action FROM action_log ORDER BY ts_ns"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bench_act","arguments":{"device_id":"dev","action":"tx","payload":"from-mcp\n"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"embeddedbench://live-context"}}),
+    ];
+    for r in &requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+    let output = mcp_child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(responses.len() >= 3, "stdout={stdout}");
+    let sql_text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let sql: Value = serde_json::from_str(sql_text).unwrap();
+    assert_eq!(
+        sql["row_count"],
+        json!(1),
+        "MCP did not see daemon action_log (not proxying): {sql}"
+    );
+    assert_eq!(sql["rows"][0][0], json!("act-1"), "{sql}");
+    assert_eq!(
+        responses[2]["result"]["isError"],
+        json!(false),
+        "{}",
+        responses[2]["result"]["content"][0]["text"]
+    );
+    let live_text = responses[3]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let live: Value = serde_json::from_str(live_text).unwrap();
+    assert!(live["action_log"].as_array().unwrap().len() >= 2, "{live}");
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
 }

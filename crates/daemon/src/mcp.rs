@@ -14,6 +14,32 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Request dispatcher shared by the in-process MCP server and the IPC proxy.
+pub trait RpcDispatch: Send + Sync {
+    fn dispatch(&self, env: RpcEnvelope) -> RpcResponse;
+}
+
+impl RpcDispatch for DaemonCore {
+    fn dispatch(&self, env: RpcEnvelope) -> RpcResponse {
+        self.handle(env)
+    }
+}
+
+/// Forwards MCP tool calls to an already-running `embd` over its Unix socket so
+/// the MCP process never opens serial/probe devices a second time.
+pub struct IpcProxy {
+    pub socket: PathBuf,
+}
+
+impl RpcDispatch for IpcProxy {
+    fn dispatch(&self, env: RpcEnvelope) -> RpcResponse {
+        match crate::ipc::send_request(&self.socket, &env) {
+            Ok(resp) => resp,
+            Err(e) => RpcResponse::err(e),
+        }
+    }
+}
+
 pub const SERVER_INSTRUCTIONS: &str = include_str!("../server_instructions.md");
 
 pub const TOOL_NAMES: &[&str] = &[
@@ -100,7 +126,7 @@ fn merge_workspace(
 fn call_tool(
     name: &str,
     args: &Value,
-    core: &DaemonCore,
+    core: &dyn RpcDispatch,
     default_workspace: &Option<PathBuf>,
     session_grants: &[GrantSpec],
 ) -> Result<Value, BenchError> {
@@ -119,7 +145,7 @@ fn call_tool(
                 ws,
                 serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
             );
-            response_result(core.handle(env))
+            response_result(core.dispatch(env))
         }
         "bench_act" => {
             let mut p: ActParams = serde_json::from_value(args.clone()).map_err(|e| {
@@ -140,7 +166,7 @@ fn call_tool(
                 ws,
                 serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
             );
-            response_result(core.handle(env))
+            response_result(core.dispatch(env))
         }
         "bench_control" => {
             let mut p: ControlParams = serde_json::from_value(args.clone()).map_err(|e| {
@@ -156,7 +182,7 @@ fn call_tool(
                 ws,
                 serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
             );
-            response_result(core.handle(env))
+            response_result(core.dispatch(env))
         }
         "bench_spectrum" => {
             let mut p: SpectrumParams = serde_json::from_value(args.clone()).map_err(|e| {
@@ -172,7 +198,7 @@ fn call_tool(
                 ws,
                 serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
             );
-            response_result(core.handle(env))
+            response_result(core.dispatch(env))
         }
         "bench_sql" => {
             let mut p: crate::rpc::SqlParams = serde_json::from_value(args.clone()).map_err(|e| {
@@ -188,7 +214,7 @@ fn call_tool(
                 ws,
                 serde_json::to_value(&p).unwrap_or_else(|_| json!({})),
             );
-            response_result(core.handle(env))
+            response_result(core.dispatch(env))
         }
         other => Err(BenchError::new(
             ErrorCode::ProbeBusy,
@@ -221,7 +247,7 @@ fn write_rpc_response<W: Write>(
 pub fn serve_stdio<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
-    core: Arc<DaemonCore>,
+    core: Arc<dyn RpcDispatch>,
     default_workspace: Option<PathBuf>,
     session_grants: Vec<GrantSpec>,
 ) -> std::io::Result<()> {
@@ -300,7 +326,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                     let value = call_tool(
                         name,
                         &args,
-                        &core,
+                        core.as_ref(),
                         &default_workspace,
                         &session_grants,
                     );
@@ -324,7 +350,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                     let env = RpcEnvelope::new("live_context", ws, json!({}));
-                    let resp = core.handle(env);
+                    let resp = core.dispatch(env);
                     let value = if resp.ok {
                         resp.result.unwrap_or(Value::Null)
                     } else {
@@ -351,7 +377,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
 
 /// Convenience wrapper using process stdin/stdout.
 pub fn serve_stdio_process(
-    core: Arc<DaemonCore>,
+    core: Arc<dyn RpcDispatch>,
     default_workspace: Option<PathBuf>,
     session_grants: Vec<GrantSpec>,
 ) -> std::io::Result<()> {
@@ -364,4 +390,10 @@ pub fn serve_stdio_process(
         default_workspace,
         session_grants,
     )
+}
+
+/// True when an `embd` IPC socket accepts a ping.
+pub fn daemon_reachable(socket: &std::path::Path) -> bool {
+    let env = RpcEnvelope::new("ping", None, json!({}));
+    matches!(crate::ipc::send_request(socket, &env), Ok(resp) if resp.ok)
 }

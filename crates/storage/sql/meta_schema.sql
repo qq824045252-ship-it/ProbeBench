@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS action_log (
     state_rev           INTEGER NOT NULL
 );
 
+-- Stage 5 hardware sync anchors (`@SYNC seq=... us=...`) persisted so
+-- alignment can be re-run offline after a daemon restart.
+CREATE TABLE IF NOT EXISTS sync_anchors (
+    device_id       TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    mcu_us          INTEGER NOT NULL,
+    PRIMARY KEY (device_id, seq, mcu_us)
+);
+
 -- Stage 5 decoded logic analyzer protocol frames.
 CREATE TABLE IF NOT EXISTS protocol_frames (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

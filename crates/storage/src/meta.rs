@@ -167,6 +167,43 @@ impl MetaDb {
         Ok(())
     }
 
+    pub fn insert_sync_anchor(
+        &self,
+        device_id: &str,
+        seq: u32,
+        mcu_us: u64,
+    ) -> Result<(), BenchError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_anchors(device_id, seq, mcu_us) VALUES(?1, ?2, ?3)",
+            params![device_id, seq as i64, mcu_us as i64],
+        )
+        .map_err(|e| sql_err("insert_sync_anchor", e))?;
+        Ok(())
+    }
+
+    pub fn list_sync_anchors(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<(u32, u64)>, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, mcu_us FROM sync_anchors WHERE device_id = ?1 ORDER BY mcu_us ASC, seq ASC",
+            )
+            .map_err(|e| sql_err("list_sync_anchors prepare", e))?;
+        let rows = stmt
+            .query_map(params![device_id], |row| {
+                Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| sql_err("list_sync_anchors query", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| sql_err("list_sync_anchors row", e))?);
+        }
+        Ok(out)
+    }
+
     pub fn upsert_digital_signal(
         &self,
         device_id: &str,

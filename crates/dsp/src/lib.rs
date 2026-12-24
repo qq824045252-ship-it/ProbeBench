@@ -94,6 +94,11 @@ pub struct SpectrumReport {
     pub filtered: Option<FilterComparison>,
     pub suppressed_due_to_jitter: bool,
     pub notes: Vec<String>,
+    /// Where the samples came from: `ring` (live RAM ring) or `spt` (persisted
+    /// `.spt` Parquet fallback after hardware disconnect/restart). Set by the
+    /// daemon; omitted for direct DSP library callers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Evaluate sampling honesty before publishing spectral peaks (Invariant #5).
@@ -676,6 +681,7 @@ pub fn analyze_spectrum(req: &SpectrumRequest) -> Result<SpectrumReport, String>
             filtered,
             suppressed_due_to_jitter: true,
             notes,
+            source: None,
         });
     }
 
@@ -721,5 +727,6 @@ pub fn analyze_spectrum(req: &SpectrumRequest) -> Result<SpectrumReport, String>
         filtered,
         suppressed_due_to_jitter: false,
         notes,
+        source: None,
     })
 }

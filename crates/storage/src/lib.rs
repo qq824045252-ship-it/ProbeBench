@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod digital;
 pub mod duck;
+pub mod export;
 pub mod hot_tail;
 pub mod meta;
 pub mod parquet_store;
@@ -12,7 +13,9 @@ pub use digital::{
     DigitalTransition, MAX_VCD_BYTES,
 };
 pub use duck::{duckdb_available, query_sql, query_sql_cached, DuckCache, SqlResult};
+pub use export::{export_table, ExportQuery, ExportStats};
 pub use meta::*;
+pub use parquet_store::{for_each_event, for_each_sample, read_events_parquet, read_samples_parquet};
 pub use spt::{spt_dir_for_workspace, FlushStats, SptConfig, SptStore};
 
 pub const META_SCHEMA_SQL: &str = include_str!("../sql/meta_schema.sql");

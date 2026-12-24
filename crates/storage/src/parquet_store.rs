@@ -1,12 +1,13 @@
 //! Arrow/Parquet segment writers for `.spt/segments/*.parquet`.
 
 use arrow::array::{
-    ArrayRef, BinaryArray, Float64Array, Int64Array, StringArray, UInt32Array, UInt64Array,
-    UInt8Array,
+    Array, ArrayRef, BinaryArray, Float64Array, Int64Array, StringArray, UInt32Array,
+    UInt64Array, UInt8Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use core_model::{BenchError, ErrorCode, RawEvent, SamplePoint};
+use core_model::{BenchError, Direction, EndpointId, ErrorCode, RawEvent, SamplePoint};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
@@ -109,6 +110,137 @@ pub fn write_events_parquet(path: &Path, events: &[RawEvent]) -> Result<u64, Ben
     ];
     let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(|e| parquet_err("batch", e))?;
     write_batch(path, schema, &batch)
+}
+
+fn column_str<'a>(batch: &'a RecordBatch, idx: usize) -> Result<&'a StringArray, BenchError> {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| parquet_err("read", format!("column {idx} is not Utf8")))
+}
+
+/// Read the row count from a Parquet footer without scanning the data.
+pub fn parquet_num_rows(path: &Path) -> Result<u64, BenchError> {
+    let file = File::open(path).map_err(|e| parquet_err("open", e))?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| parquet_err("reader", e))?;
+    let rows = builder.metadata().file_metadata().num_rows();
+    Ok(rows.max(0) as u64)
+}
+
+/// Read all `SamplePoint` rows from a samples Parquet segment.
+pub fn read_samples_parquet(path: &Path) -> Result<Vec<SamplePoint>, BenchError> {
+    let mut out = Vec::new();
+    for_each_sample(path, |s| {
+        out.push(s);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Read all `RawEvent` rows from an events Parquet segment.
+pub fn read_events_parquet(path: &Path) -> Result<Vec<RawEvent>, BenchError> {
+    let mut out = Vec::new();
+    for_each_event(path, |e| {
+        out.push(e);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Stream sample rows from a Parquet segment batch-by-batch. The callback
+/// returns `Ok(false)` to stop early (e.g. export limit reached).
+pub fn for_each_sample<F>(path: &Path, mut f: F) -> Result<(), BenchError>
+where
+    F: FnMut(SamplePoint) -> Result<bool, BenchError>,
+{
+    let file = File::open(path).map_err(|e| parquet_err("open", e))?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| parquet_err("reader", e))?;
+    let reader = builder.build().map_err(|e| parquet_err("reader", e))?;
+    for batch in reader {
+        let batch = batch.map_err(|e| parquet_err("batch", e))?;
+        let endpoint = column_str(&batch, 0)?;
+        let channel = column_str(&batch, 1)?;
+        let ts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| parquet_err("read", "ts_ns is not Int64"))?;
+        let value = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| parquet_err("read", "value is not Float64"))?;
+        let flags = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| parquet_err("read", "flags is not UInt32"))?;
+        for i in 0..batch.num_rows() {
+            let keep = f(SamplePoint {
+                endpoint_id: EndpointId(endpoint.value(i).to_string()),
+                channel_id: channel.value(i).to_string(),
+                ts_ns: ts.value(i),
+                value: value.value(i),
+                flags: flags.value(i),
+            })?;
+            if !keep {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream event rows from a Parquet segment batch-by-batch. The callback
+/// returns `Ok(false)` to stop early.
+pub fn for_each_event<F>(path: &Path, mut f: F) -> Result<(), BenchError>
+where
+    F: FnMut(RawEvent) -> Result<bool, BenchError>,
+{
+    let file = File::open(path).map_err(|e| parquet_err("open", e))?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| parquet_err("reader", e))?;
+    let reader = builder.build().map_err(|e| parquet_err("reader", e))?;
+    for batch in reader {
+        let batch = batch.map_err(|e| parquet_err("batch", e))?;
+        let endpoint = column_str(&batch, 0)?;
+        let ts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| parquet_err("read", "ts_ns is not Int64"))?;
+        let dir = column_str(&batch, 2)?;
+        let payload = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| parquet_err("read", "payload is not Binary"))?;
+        let flags = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| parquet_err("read", "flags is not UInt32"))?;
+        for i in 0..batch.num_rows() {
+            let keep = f(RawEvent {
+                endpoint_id: EndpointId(endpoint.value(i).to_string()),
+                ts_ns: ts.value(i),
+                dir: if dir.value(i) == "tx" {
+                    Direction::Tx
+                } else {
+                    Direction::Rx
+                },
+                payload: payload.value(i).to_vec(),
+                flags: flags.value(i),
+            })?;
+            if !keep {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn write_digital_parquet(

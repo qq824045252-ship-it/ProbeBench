@@ -1491,3 +1491,216 @@ fn v_frame_pins_joins_protocol_frames_with_pin_levels() {
     );
     rt.shutdown();
 }
+
+fn spi_mode1_vcd(mosi: u8) -> String {
+    let mut s = String::from(
+        "$timescale 1 ns $end\n\
+         $scope module top $end\n\
+         $var wire 1 ! CS $end\n\
+         $var wire 1 \" SCLK $end\n\
+         $var wire 1 # MOSI $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n\
+         #0\n1!\n0\"\n0#\n",
+    );
+    let mut t = 100i64;
+    s.push_str(&format!("#{t}\n0!\n"));
+    t += 10;
+    for b in (0..8).rev() {
+        // Mode 1: data changes between the rising (launch) and falling
+        // (sample) edge. Mode 0 samples the rising edge and sees the old bit.
+        s.push_str(&format!("#{t}\n1\"\n"));
+        t += 5;
+        let bit = (mosi >> b) & 1;
+        s.push_str(&format!("#{t}\n{bit}#\n"));
+        t += 5;
+        s.push_str(&format!("#{t}\n0\"\n"));
+        t += 10;
+    }
+    s.push_str(&format!("#{t}\n1!\n"));
+    s
+}
+
+#[test]
+fn import_vcd_spi_mode_1_samples_falling_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let vcd_path = dir.path().join("mode1.vcd");
+    std::fs::write(&vcd_path, spi_mode1_vcd(0xA5)).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "anchor_ns": 0,
+                "time_offset_ns": 1_000_000,
+                "sample_rate_hz": 1_000_000.0,
+                "channels": "D0=CS,D1=SCLK,D2=MOSI",
+                "spi_mode": 1
+            }),
+        )
+        .unwrap();
+    assert_eq!(res["spi_words"], json!(1), "{res}");
+    let rows = rt
+        .sql(
+            "SELECT summary FROM protocol_frames WHERE protocol='spi' ORDER BY id DESC LIMIT 1",
+            10,
+        )
+        .unwrap();
+    assert!(
+        rows.rows[0][0].as_str().unwrap().contains("MOSI=0xA5"),
+        "{rows:?}"
+    );
+
+    // Mode 0 samples the rising edge (old bit) -> shifted 0x52, proving the
+    // spi_mode argument actually selects the sampling edge.
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "anchor_ns": 0,
+                "time_offset_ns": 1_000_000,
+                "sample_rate_hz": 1_000_000.0,
+                "channels": "D0=CS,D1=SCLK,D2=MOSI",
+                "spi_mode": 0
+            }),
+        )
+        .unwrap();
+    assert_eq!(res["spi_words"], json!(1), "{res}");
+    let rows = rt
+        .sql(
+            "SELECT summary FROM protocol_frames WHERE protocol='spi' ORDER BY id DESC LIMIT 1",
+            10,
+        )
+        .unwrap();
+    assert!(
+        rows.rows[0][0].as_str().unwrap().contains("MOSI=0x52"),
+        "{rows:?}"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn export_streams_over_64kb_via_control_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    {
+        let spt = storage::spt_dir_for_workspace(&ws);
+        let store = storage::SptStore::open(&spt, storage::SptConfig::default()).unwrap();
+        let mut samples = Vec::new();
+        for i in 0..5000i64 {
+            samples.push(core_model::SamplePoint {
+                endpoint_id: core_model::EndpointId("dev.uart".into()),
+                channel_id: "ch0".into(),
+                ts_ns: i * 1_000_000,
+                value: i as f64,
+                flags: 0,
+            });
+        }
+        store.append_samples(&samples).unwrap();
+        store.flush().unwrap();
+        store
+            .meta()
+            .insert_protocol_frame("dev", "spi", 123, "SPI MOSI=0xA5", "a55a", "[]")
+            .unwrap();
+    }
+
+    let rt = WorkspaceRuntime::open(ws.clone()).unwrap();
+    let csv_path = dir.path().join("samples.csv");
+    let res = rt
+        .control(
+            "export",
+            None,
+            json!({
+                "table": "samples",
+                "format": "csv",
+                "path": csv_path.to_str().unwrap()
+            }),
+        )
+        .unwrap();
+    assert_eq!(res["rows"], json!(5000), "{res}");
+    assert!(res["bytes"].as_u64().unwrap() > 64 * 1024, "{res}");
+    assert_eq!(res["truncated"], json!(false), "{res}");
+    let bytes = std::fs::metadata(&csv_path).unwrap().len();
+    assert!(bytes > 64 * 1024, "{bytes}");
+    assert_eq!(std::fs::read_to_string(&csv_path).unwrap().lines().count(), 5001);
+
+    let jsonl_path = dir.path().join("frames.jsonl");
+    let res = rt
+        .control(
+            "export",
+            None,
+            json!({
+                "table": "frames",
+                "format": "jsonl",
+                "path": jsonl_path.to_str().unwrap()
+            }),
+        )
+        .unwrap();
+    assert_eq!(res["rows"], json!(1), "{res}");
+    let txt = std::fs::read_to_string(&jsonl_path).unwrap();
+    assert!(txt.contains("\"protocol\":\"spi\""), "{txt}");
+    rt.shutdown();
+
+    // CLI `emb export` through a running daemon.
+    let socket = dir.path().join("embd.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_embd"))
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || socket.exists()));
+    let cli_csv = dir.path().join("cli.csv");
+    let out = run_emb(
+        &[
+            "export",
+            "--table",
+            "samples",
+            "--format",
+            "csv",
+            "--out",
+            cli_csv.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ],
+        dir.path(),
+        &socket,
+    );
+    assert!(
+        out.status.success(),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["rows"], json!(5000), "{v}");
+    assert!(std::fs::metadata(&cli_csv).unwrap().len() > 64 * 1024);
+    let _ = child.kill();
+    let _ = child.wait();
+}

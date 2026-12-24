@@ -173,10 +173,10 @@ CREATE TABLE mem_digital_signal_map(device_id VARCHAR, bank_id INTEGER, bit_inde
 CREATE TABLE annotations(annotation_id VARCHAR, device_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, label VARCHAR, processed BOOLEAN);\n\
 CREATE TABLE gaps(id BIGINT, endpoint_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, reason VARCHAR);\n\
 CREATE TABLE action_log(act_id VARCHAR, ts_ns BIGINT, device_id VARCHAR, action VARCHAR, params_json VARCHAR, ref_annotation_id VARCHAR, before_summary VARCHAR, after_summary VARCHAR, state_rev BIGINT);\n\
-CREATE TABLE segment_index(segment_seq BIGINT, kind VARCHAR, file_path VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, byte_size BIGINT);\n\
+CREATE TABLE segment_index(segment_seq BIGINT, kind VARCHAR, file_path VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, byte_size BIGINT, row_count BIGINT);\n\
 CREATE TABLE minmax_pyramid(endpoint_id VARCHAR, channel_id VARCHAR, bucket_ns BIGINT, min_val DOUBLE, max_val DOUBLE);\n\
 CREATE TABLE protocol_frames(id BIGINT, device_id VARCHAR, protocol VARCHAR, ts_ns BIGINT, summary VARCHAR, bytes_hex VARCHAR, flags_json VARCHAR);\n\
-CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT);\n";
+CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT, host_ts_ns BIGINT);\n";
 
 fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), BenchError> {
     // Read the SQLite snapshot once, then bulk-load DuckDB with the appender.
@@ -191,10 +191,15 @@ fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), Be
     let actions = meta.list_action_log()?;
     let segments = meta.list_segments()?;
     let minmax = meta.list_minmax()?;
-    let mut anchors: Vec<(String, i64, i64)> = Vec::new();
+    let mut anchors: Vec<(String, i64, i64, i64)> = Vec::new();
     for d in &devices {
-        for (seq, mcu_us) in meta.list_sync_anchors(&d.device_id)? {
-            anchors.push((d.device_id.clone(), seq as i64, mcu_us as i64));
+        for row in meta.list_sync_anchors(&d.device_id)? {
+            anchors.push((
+                d.device_id.clone(),
+                row.seq as i64,
+                row.mcu_us as i64,
+                row.host_ts_ns,
+            ));
         }
     }
     let frames = meta.list_protocol_frames(None)?;
@@ -361,6 +366,7 @@ fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), Be
                 s.start_ts_ns,
                 s.end_ts_ns,
                 s.byte_size as i64,
+                s.row_count as i64,
             ))
             .map_err(|e| sql_err("metadata injection", e))?;
         }
@@ -384,8 +390,8 @@ fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), Be
     }
     {
         let mut app = app!("sync_anchors");
-        for (device_id, seq, mcu_us) in &anchors {
-            app.append_row((device_id.as_str(), *seq, *mcu_us))
+        for (device_id, seq, mcu_us, host_ts_ns) in &anchors {
+            app.append_row((device_id.as_str(), *seq, *mcu_us, *host_ts_ns))
                 .map_err(|e| sql_err("metadata injection", e))?;
         }
         app.flush()
@@ -501,17 +507,15 @@ fn create_parquet_views(
     // AI diagnostic timeline: decoded protocol frames joined with the nearest
     // aligned digital sample (pin levels at that instant). One query answers
     // "what was the bus doing and what were the pins at this moment".
+    // Native DuckDB ASOF LEFT JOIN replaces the slower LATERAL subquery.
     batch.push_str(
         "CREATE OR REPLACE VIEW v_frame_pins AS\n\
          SELECT f.device_id, f.protocol, f.ts_ns, f.summary, f.bytes_hex,\n\
-                a.aligned_ts_ns, a.mask,\n\
+                d.aligned_ts_ns, d.mask,\n\
                 COALESCE(m.signal_map_json, '{}') AS signal_map_json\n\
          FROM protocol_frames f\n\
-         LEFT JOIN LATERAL (\n\
-           SELECT aligned_ts_ns, mask FROM v_digital_aligned d\n\
-           WHERE d.device_id = f.device_id AND d.aligned_ts_ns <= f.ts_ns\n\
-           ORDER BY d.aligned_ts_ns DESC LIMIT 1\n\
-         ) a ON TRUE\n\
+         ASOF LEFT JOIN v_digital_aligned d\n\
+           ON f.device_id = d.device_id AND f.ts_ns >= d.aligned_ts_ns\n\
          LEFT JOIN (\n\
            SELECT device_id,\n\
                   to_json(map_from_entries(list(struct_pack(bit_index := bit_index, signal_name := signal_name)))) AS signal_map_json\n\

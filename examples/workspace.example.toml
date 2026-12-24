@@ -59,6 +59,8 @@ backend = "sigrok-cli"
 driver = "fx2lafw"
 sample_rate_hz = 24000000
 channels = "D0=CS,D1=SCLK,D2=MOSI,D3=MISO,D4=DRDY,D7=SYNC"
+# Optional SPI CPOL/CPHA mode 0..3 for decoding (0/3 sample rising, 1/2 falling).
+# spi_mode = 1
 # Optional: keep a rolling logic watch running so observe/SQL always have
 # fresh digital edges and decoded protocol frames (0/unset = disabled).
 # duration_ms = 900

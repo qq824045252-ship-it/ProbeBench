@@ -411,3 +411,132 @@ fn cli_spectrum_queries_live_daemon() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn offline_spectrum_falls_back_to_spt_with_dynamic_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        format!(
+            r#"
+[[device]]
+id = "dev"
+alias = "Offline KV"
+bind = {{ path = "{}" }}
+
+[[device.ports]]
+port_id = "uart"
+kind = "uart"
+baud = 115200
+framing = {{ mode = "line" }}
+parser = "kv"
+channels = 1
+"#,
+            pty.slave_path_string()
+        )
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, &toml).unwrap();
+    {
+        let rt = WorkspaceRuntime::open(ws.clone()).unwrap();
+        wait_connected(&rt, &["dev.uart"]);
+        // Paced KV frames at 250 Hz producing the dynamic channel `v`.
+        let start = Instant::now();
+        for i in 0..160u32 {
+            let target = start + Duration::from_millis(4 * (i as u64 + 1));
+            while Instant::now() < target {
+                std::hint::spin_loop();
+            }
+            let t = i as f64 * 0.004;
+            let v = (2.0 * std::f64::consts::PI * 20.0 * t).sin();
+            pty.write_master(format!("v={v:.6}\n").as_bytes()).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                rt.sample_count("dev.uart", "v") >= 150
+            }),
+            "samples not decoded: {}",
+            rt.sample_count("dev.uart", "v")
+        );
+        rt.flush_storage().unwrap();
+        rt.shutdown();
+    }
+
+    // Reopen with the device disconnected: RAM ring starts empty and the port
+    // stays offline. Spectrum must fall back to the persisted `.spt` samples,
+    // and the dynamic KV channel must still be resolvable from meta.sqlite.
+    let offline = toml.replace(
+        &pty.slave_path_string(),
+        "/nonexistent/pb-offline-device",
+    );
+    std::fs::write(&ws, offline).unwrap();
+    let rt2 = WorkspaceRuntime::open(ws.clone()).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        rt2.state_snapshot()
+            .ports
+            .iter()
+            .all(|p| p.actual_state != ActualState::Connected)
+    }));
+    let report = rt2
+        .spectrum(&SpectrumParams {
+            endpoint_id: "dev.uart".into(),
+            channel_id: "v".into(),
+            window_sec: Some(10.0),
+            top_n: Some(3),
+            filter: None,
+            workspace: None,
+        })
+        .expect("offline spectrum fallback to .spt");
+    assert_eq!(report.source.as_deref(), Some("spt"), "{report:?}");
+    assert!(report.sample_count >= 150, "sample_count={}", report.sample_count);
+    assert!(
+        report.quality.effective_hz > 100.0,
+        "effective_hz={}",
+        report.quality.effective_hz
+    );
+    let codes: Vec<&str> = report
+        .quality
+        .warnings
+        .iter()
+        .map(|w| w.reason_code.as_str())
+        .collect();
+    assert!(codes.contains(&"NON_UNIFORM_STREAM"), "{codes:?}");
+
+    let summary = rt2.observe(None, 10.0);
+    assert_eq!(summary.hardware.as_deref(), Some("offline"), "{summary:?}");
+    assert!(
+        summary
+            .offline_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("bench_spectrum"),
+        "{summary:?}"
+    );
+    let hist = summary.history.as_ref().expect("history hint");
+    assert!(hist.samples >= 150, "{hist:?}");
+    assert!(hist.events > 0, "{hist:?}");
+    assert!(hist.ring_empty, "{hist:?}");
+    assert!(
+        !summary.devices[0].logs.is_empty()
+            && summary.devices[0].logs.iter().any(|l| l.contains("v=")),
+        "tail logs from .spt missing: {:?}",
+        summary.devices[0].logs
+    );
+    assert!(
+        !summary.devices[0]
+            .anomalies
+            .iter()
+            .any(|a| a.starts_with("PORT ")),
+        "offline port anomaly spam: {:?}",
+        summary.devices[0].anomalies
+    );
+    assert!(
+        serde_json::to_vec(&summary).unwrap().len() <= core_model::OBSERVE_MAX_BYTES,
+        "observe exceeds 1.5KB budget"
+    );
+    let sql = rt2.sql("SELECT count(*) AS n FROM samples", 10).unwrap();
+    assert!(sql.rows[0][0].as_u64().unwrap() >= 150);
+    rt2.shutdown();
+}

@@ -23,6 +23,16 @@ pub struct SegmentRecord {
     pub start_ts_ns: i64,
     pub end_ts_ns: i64,
     pub byte_size: u64,
+    #[serde(default)]
+    pub row_count: u64,
+}
+
+/// Persisted `@SYNC` anchor with host receive time (`host_ts_ns` = epoch ns).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncAnchorRow {
+    pub seq: u32,
+    pub mcu_us: u64,
+    pub host_ts_ns: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,11 +124,38 @@ pub struct SessionRow {
 /// (the RAM ring is empty, but history is still queryable via `bench_sql`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStats {
+    pub samples: u64,
+    pub events: u64,
     pub protocol_frames: u64,
     pub sync_anchors: u64,
     pub action_log: u64,
     pub segments: u64,
     pub last_ts_ns: Option<i64>,
+}
+
+/// Add a column to a pre-existing table when opening a `.spt` package created
+/// before the column existed. Fresh databases already have it via the schema.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> Result<bool, BenchError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| sql_err("schema check", e))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| sql_err("schema check", e))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == column);
+    drop(stmt);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+            .map_err(|e| sql_err("schema migrate", e))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[derive(Clone)]
@@ -142,9 +179,35 @@ impl MetaDb {
             .map_err(|e| sql_err("busy_timeout", e))?;
         conn.execute_batch(META_SCHEMA_SQL)
             .map_err(|e| sql_err("schema init", e))?;
-        Ok(Self {
+        let added_row_count = ensure_column(
+            &conn,
+            "segment_index",
+            "row_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "sync_anchors",
+            "host_ts_ns",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        let meta = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        if added_row_count {
+            // One-time repair for legacy `.spt` packages: read Parquet row
+            // counts from footers so observe history counters are not zero.
+            let base = path.parent().unwrap_or_else(|| Path::new("."));
+            if let Ok(segments) = meta.list_segments() {
+                for seg in segments {
+                    let abs = base.join(&seg.file_path);
+                    if let Ok(n) = crate::parquet_store::parquet_num_rows(&abs) {
+                        let _ = meta.update_segment_row_count(seg.segment_seq, n);
+                    }
+                }
+            }
+        }
+        Ok(meta)
     }
 
     /// Cheap change-detection fingerprint of everything injected into the
@@ -179,7 +242,19 @@ impl MetaDb {
                 |row| row.get(0),
             )
             .map_err(|e| sql_err("history_stats", e))?;
+        let sum_kind = |kind: &str| -> Result<u64, BenchError> {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(row_count), 0) FROM segment_index WHERE kind = ?1",
+                    params![kind],
+                    |row| row.get(0),
+                )
+                .map_err(|e| sql_err("history_stats", e))?;
+            Ok(n.max(0) as u64)
+        };
         Ok(HistoryStats {
+            samples: sum_kind("samples")?,
+            events: sum_kind("events")?,
             protocol_frames: count("SELECT COUNT(*) FROM protocol_frames")?,
             sync_anchors: count("SELECT COUNT(*) FROM sync_anchors")?,
             action_log: count("SELECT COUNT(*) FROM action_log")?,
@@ -224,11 +299,13 @@ impl MetaDb {
         device_id: &str,
         seq: u32,
         mcu_us: u64,
+        host_ts_ns: i64,
     ) -> Result<(), BenchError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR IGNORE INTO sync_anchors(device_id, seq, mcu_us) VALUES(?1, ?2, ?3)",
-            params![device_id, seq as i64, mcu_us as i64],
+            "INSERT OR IGNORE INTO sync_anchors(device_id, seq, mcu_us, host_ts_ns)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![device_id, seq as i64, mcu_us as i64, host_ts_ns],
         )
         .map_err(|e| sql_err("insert_sync_anchor", e))?;
         Ok(())
@@ -237,22 +314,58 @@ impl MetaDb {
     pub fn list_sync_anchors(
         &self,
         device_id: &str,
-    ) -> Result<Vec<(u32, u64)>, BenchError> {
+    ) -> Result<Vec<SyncAnchorRow>, BenchError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT seq, mcu_us FROM sync_anchors WHERE device_id = ?1 ORDER BY mcu_us ASC, seq ASC",
+                "SELECT seq, mcu_us, host_ts_ns FROM sync_anchors WHERE device_id = ?1
+                 ORDER BY mcu_us ASC, seq ASC, host_ts_ns ASC",
             )
             .map_err(|e| sql_err("list_sync_anchors prepare", e))?;
         let rows = stmt
             .query_map(params![device_id], |row| {
-                Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u64))
+                Ok(SyncAnchorRow {
+                    seq: row.get::<_, i64>(0)? as u32,
+                    mcu_us: row.get::<_, i64>(1)? as u64,
+                    host_ts_ns: row.get(2)?,
+                })
             })
             .map_err(|e| sql_err("list_sync_anchors query", e))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| sql_err("list_sync_anchors row", e))?);
         }
+        Ok(out)
+    }
+
+    /// Newest `limit` anchors by host receive time (ascending order) so a fit
+    /// uses only the current MCU boot and stays cheap with large histories.
+    pub fn list_recent_sync_anchors(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SyncAnchorRow>, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, mcu_us, host_ts_ns FROM sync_anchors WHERE device_id = ?1
+                 ORDER BY host_ts_ns DESC, mcu_us DESC, seq DESC LIMIT ?2",
+            )
+            .map_err(|e| sql_err("list_recent_sync_anchors prepare", e))?;
+        let rows = stmt
+            .query_map(params![device_id, limit as i64], |row| {
+                Ok(SyncAnchorRow {
+                    seq: row.get::<_, i64>(0)? as u32,
+                    mcu_us: row.get::<_, i64>(1)? as u64,
+                    host_ts_ns: row.get(2)?,
+                })
+            })
+            .map_err(|e| sql_err("list_recent_sync_anchors query", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| sql_err("list_recent_sync_anchors row", e))?);
+        }
+        out.reverse();
         Ok(out)
     }
 
@@ -420,18 +533,29 @@ impl MetaDb {
     pub fn insert_segment(&self, seg: &SegmentRecord) -> Result<(), BenchError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO segment_index(segment_seq, kind, file_path, start_ts_ns, end_ts_ns, byte_size)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO segment_index(segment_seq, kind, file_path, start_ts_ns, end_ts_ns, byte_size, row_count)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 seg.segment_seq as i64,
                 seg.kind,
                 seg.file_path,
                 seg.start_ts_ns,
                 seg.end_ts_ns,
-                seg.byte_size as i64
+                seg.byte_size as i64,
+                seg.row_count as i64
             ],
         )
         .map_err(|e| sql_err("insert_segment", e))?;
+        Ok(())
+    }
+
+    pub fn update_segment_row_count(&self, segment_seq: u64, row_count: u64) -> Result<(), BenchError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE segment_index SET row_count = ?1 WHERE segment_seq = ?2",
+            params![row_count as i64, segment_seq as i64],
+        )
+        .map_err(|e| sql_err("update_segment_row_count", e))?;
         Ok(())
     }
 
@@ -474,7 +598,7 @@ impl MetaDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT segment_seq, kind, file_path, start_ts_ns, end_ts_ns, byte_size
+                "SELECT segment_seq, kind, file_path, start_ts_ns, end_ts_ns, byte_size, row_count
                  FROM segment_index ORDER BY segment_seq ASC",
             )
             .map_err(|e| sql_err("list_segments prepare", e))?;
@@ -487,6 +611,7 @@ impl MetaDb {
                     start_ts_ns: row.get(3)?,
                     end_ts_ns: row.get(4)?,
                     byte_size: row.get::<_, i64>(5)? as u64,
+                    row_count: row.get::<_, i64>(6)? as u64,
                 })
             })
             .map_err(|e| sql_err("list_segments query", e))?;

@@ -244,6 +244,8 @@ pub struct SyncSummary {
 /// this hint tells the AI where to look instead of assuming the session is new.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryHint {
+    pub samples: u64,
+    pub events: u64,
     pub protocol_frames: u64,
     pub sync_anchors: u64,
     pub action_log: u64,
@@ -285,6 +287,13 @@ pub struct ObserveSummary {
     pub logic_watch: Option<LogicWatchSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history: Option<HistoryHint>,
+    /// Explicit hardware availability (`online` when any port is connected,
+    /// `offline` when all configured ports are disconnected).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+    /// Compact recovery hint when hardware is offline but `.spt` history exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_hint: Option<String>,
     pub truncated: bool,
 }
 
@@ -341,6 +350,9 @@ impl ObserveSummary {
         }
         if size(self) > max_bytes && self.history.is_some() {
             self.history = None;
+        }
+        if size(self) > max_bytes && self.offline_hint.is_some() {
+            self.offline_hint = None;
         }
 
         // Pass 1: drop folded logs from the tail across devices in round-robin.
@@ -429,6 +441,8 @@ mod tests {
             sync: None,
             logic_watch: None,
             history: None,
+            hardware: Some("online".into()),
+            offline_hint: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);
@@ -466,6 +480,8 @@ mod tests {
             sync: None,
             logic_watch: None,
             history: None,
+            hardware: Some("online".into()),
+            offline_hint: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);

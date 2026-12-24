@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS segment_index (
     file_path       TEXT NOT NULL,
     start_ts_ns     INTEGER NOT NULL,
     end_ts_ns       INTEGER NOT NULL,
-    byte_size       INTEGER NOT NULL
+    byte_size       INTEGER NOT NULL,
+    row_count       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS minmax_pyramid (
@@ -83,12 +84,14 @@ CREATE TABLE IF NOT EXISTS action_log (
 );
 
 -- Stage 5 hardware sync anchors (`@SYNC seq=... us=...`) persisted so
--- alignment can be re-run offline after a daemon restart.
+-- alignment can be re-run offline after a daemon restart. `host_ts_ns` is the
+-- host receive time so fitting can window out anchors from an earlier MCU boot.
 CREATE TABLE IF NOT EXISTS sync_anchors (
     device_id       TEXT NOT NULL,
     seq             INTEGER NOT NULL,
     mcu_us          INTEGER NOT NULL,
-    PRIMARY KEY (device_id, seq, mcu_us)
+    host_ts_ns      INTEGER NOT NULL,
+    PRIMARY KEY (device_id, host_ts_ns, seq, mcu_us)
 );
 
 -- Stage 5 decoded logic analyzer protocol frames.

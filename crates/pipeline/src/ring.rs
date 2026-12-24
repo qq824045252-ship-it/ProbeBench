@@ -269,7 +269,7 @@ impl RamRing {
 
     pub fn push_sync_anchor(&mut self, anchor: RttSyncAnchor) {
         self.sync_anchors.push_back(anchor);
-        while self.sync_anchors.len() > 200 {
+        while self.sync_anchors.len() > 300 {
             self.sync_anchors.pop_front();
         }
     }

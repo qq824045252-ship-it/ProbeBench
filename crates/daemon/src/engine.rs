@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use transport::discovery::{discover_devices, resolve_device_port_paths, DiscoveryRoots};
 use transport::microlink::{MicrolinkReplPreset, ReconnectPolicy};
 use transport::probe::{FlashOutcome, ProbeArbiter, ProbeBackend};
@@ -345,6 +345,7 @@ struct PortWorker {
     probe_arbiters: Arc<Mutex<HashMap<String, Arc<ProbeArbiter>>>>,
     probe_backends: Arc<Mutex<HashMap<String, Arc<dyn ProbeBackend>>>>,
     clock: Arc<SessionClock>,
+    known_channels: Mutex<HashSet<String>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -468,22 +469,41 @@ impl PortWorker {
                     persisted_samples.push(sp);
                 }
             }
+            let mut sync_anchors = Vec::new();
+            let host_ts_ns = host_epoch_ns();
             for line in &chunk.lines {
-                if let Some(anchor) = sync_align::parse_rtt_sync_line(line) {
+                if let Some(mut anchor) = sync_align::parse_rtt_sync_line(line) {
+                    anchor.host_ts_ns = Some(host_ts_ns);
                     ring.push_sync_anchor(anchor);
+                    sync_anchors.push(anchor);
                 } else {
                     ring.push_log(&self.endpoint_id, now_ns, line.clone());
                 }
             }
-        }
-        // Persist `@SYNC` anchors so offline re-alignment still works after a
-        // daemon restart (the RAM ring is empty for a fresh process).
-        for line in &chunk.lines {
-            if let Some(anchor) = sync_align::parse_rtt_sync_line(line) {
-                let _ = self
-                    .store
-                    .meta()
-                    .insert_sync_anchor(&self.device_id, anchor.seq, anchor.mcu_us);
+            drop(ring);
+            // Persist `@SYNC` anchors so offline re-alignment still works after a
+            // daemon restart (the RAM ring is empty for a fresh process).
+            for anchor in &sync_anchors {
+                let _ = self.store.meta().insert_sync_anchor(
+                    &self.device_id,
+                    anchor.seq,
+                    anchor.mcu_us,
+                    host_ts_ns,
+                );
+            }
+            // Register dynamically discovered channels (KV keys / extra CSV
+            // columns) in meta.sqlite so offline spectrum lookups can resolve
+            // them after a restart even with an empty RAM ring.
+            let mut new_channels: Vec<String> = Vec::new();
+            if let Ok(mut known) = self.known_channels.lock() {
+                for s in &persisted_samples {
+                    if known.insert(s.channel_id.clone()) {
+                        new_channels.push(s.channel_id.clone());
+                    }
+                }
+            }
+            for ch in new_channels {
+                let _ = self.store.meta().upsert_channel(&self.endpoint_id, &ch, None);
             }
         }
         if !persisted_samples.is_empty() {
@@ -926,9 +946,13 @@ impl WorkspaceRuntime {
         let hydrated_ring = {
             let mut ring = RamRing::new(retention_ns);
             for dev in &cfg.devices {
-                if let Ok(rows) = store.meta().list_sync_anchors(&dev.id) {
-                    for (seq, mcu_us) in rows {
-                        ring.push_sync_anchor(sync_align::RttSyncAnchor { seq, mcu_us });
+                if let Ok(rows) = store.meta().list_recent_sync_anchors(&dev.id, 300) {
+                    for row in rows {
+                        ring.push_sync_anchor(sync_align::RttSyncAnchor {
+                            seq: row.seq,
+                            mcu_us: row.mcu_us,
+                            host_ts_ns: Some(row.host_ts_ns),
+                        });
                     }
                 }
             }
@@ -1056,7 +1080,7 @@ impl WorkspaceRuntime {
         let worker = PortWorker {
             endpoint_id: endpoint_id.clone(),
             device_id: dev.id.clone(),
-            channels,
+            channels: channels.clone(),
             device_cfg: dev.clone(),
             port_cfg: port.clone(),
             roots: self.discovery_roots.clone(),
@@ -1072,6 +1096,7 @@ impl WorkspaceRuntime {
             probe_arbiters: self.probe_arbiters.clone(),
             probe_backends: self.probe_backends.clone(),
             clock: self.clock.clone(),
+            known_channels: Mutex::new(channels.into_iter().collect()),
             shutdown: worker_shutdown.clone(),
         };
         let is_probe = port.kind == "rtt_swd";
@@ -1166,20 +1191,36 @@ impl WorkspaceRuntime {
                 )
             })?;
         let channel = params.channel_id.clone();
-        let known_channel = port.channels.iter().any(|c| c == &channel) || {
+        let meta_channels: Vec<String> = self
+            .store
+            .meta()
+            .list_channels()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.endpoint_id == params.endpoint_id)
+            .map(|c| c.channel_id)
+            .collect();
+        let ring_channels: Vec<String> = {
             let ring = self.ring.lock().unwrap();
             ring.channel_ids(&params.endpoint_id)
-                .iter()
-                .any(|c| c == &channel)
         };
+        let known_channel = port.channels.iter().any(|c| c == &channel)
+            || ring_channels.iter().any(|c| c == &channel)
+            || meta_channels.iter().any(|c| c == &channel);
         if !known_channel {
+            let mut available: Vec<String> = port.channels.clone();
+            for c in ring_channels.iter().chain(meta_channels.iter()) {
+                if !available.iter().any(|x| x == c) {
+                    available.push(c.clone());
+                }
+            }
             return Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!(
                     "unknown channel `{}` for endpoint `{}`",
                     channel, params.endpoint_id
                 ),
-                format!("Available channels: {}", port.channels.join(", ")),
+                format!("Available channels: {}", available.join(", ")),
             ));
         }
         let window_sec = params
@@ -1190,24 +1231,51 @@ impl WorkspaceRuntime {
         let top_n = params.top_n.unwrap_or(5).clamp(1, 20) as usize;
         let now_ns = self.clock.now_ns();
         let window_ns = (window_sec * 1e9) as i64;
-        let pts = {
+        let mut source = "ring";
+        let mut pts = {
             let ring = self.ring.lock().unwrap();
             ring.recent_samples(&params.endpoint_id, &channel, window_ns, now_ns)
         };
+        let mut quality = port.sampler.lock().unwrap().quality();
+        let ring_count = pts.len();
         if pts.len() < 8 {
+            // RAM ring is empty/short (e.g. after daemon restart or hardware
+            // disconnect): fall back to the latest persisted `.spt` samples and
+            // re-derive quality from their real timestamps.
+            if let Ok(spt_pts) = self.store.recent_samples_from_spt(
+                &params.endpoint_id,
+                &channel,
+                window_ns,
+                65536,
+            ) {
+                if spt_pts.len() >= 8 {
+                    let arrivals: Vec<i64> = spt_pts.iter().map(|p| p.ts_ns).collect();
+                    let tracker = SamplingTracker::from_arrival_ns(
+                        port.nominal_hz,
+                        false,
+                        &arrivals,
+                    );
+                    quality = tracker.quality();
+                    pts = spt_pts;
+                    source = "spt";
+                }
+            }
+        }
+        if pts.len() < 8 {
+            let spt_count = if source == "spt" { pts.len() } else { 0 };
             return Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!(
-                    "not enough samples for spectral analysis on {}/{} (got {}, need >= 8)",
+                    "not enough samples for spectral analysis on {}/{} (ring {}, .spt {}, need >= 8)",
                     params.endpoint_id,
                     channel,
-                    pts.len()
+                    ring_count,
+                    spt_count
                 ),
-                "Wait for more samples or increase --window-sec.",
+                "Wait for more samples, increase --window-sec, or check persisted .spt history via emb sql/export.",
             ));
         }
-        let mut quality = port.sampler.lock().unwrap().quality();
-        if !(quality.effective_hz.is_finite() && quality.effective_hz > 0.0) {
+        if source == "ring" && !(quality.effective_hz.is_finite() && quality.effective_hz > 0.0) {
             let first = pts.first().map(|p| p.ts_ns).unwrap_or(0);
             let last = pts.last().map(|p| p.ts_ns).unwrap_or(0);
             if pts.len() > 1 && last > first {
@@ -1223,13 +1291,15 @@ impl WorkspaceRuntime {
             start_ts_ns,
             filter: params.filter.clone(),
         };
-        dsp::analyze_spectrum(&req).map_err(|e| {
+        let mut report = dsp::analyze_spectrum(&req).map_err(|e| {
             BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("spectrum analysis failed: {e}"),
                 "Check that the channel has enough samples and a measurable effective_hz; inspect sampling_quality.",
             )
-        })
+        })?;
+        report.source = Some(source.to_string());
+        Ok(report)
     }
 
     fn try_hw_sync(
@@ -1263,7 +1333,23 @@ impl WorkspaceRuntime {
             .map(|t| (t.ts_ns, t.mask))
             .collect();
         let pulses = sync_align::extract_pulses_from_transitions(&raw, sync_bit, sample_rate_hz);
-        let anchors = self.ring.lock().unwrap().sync_anchors();
+        let mut anchors = self.ring.lock().unwrap().sync_anchors();
+        if anchors.len() < 2 {
+            if let Ok(rows) = self.store.meta().list_recent_sync_anchors(&import.device_id, 300) {
+                anchors = rows
+                    .into_iter()
+                    .map(|r| sync_align::RttSyncAnchor {
+                        seq: r.seq,
+                        mcu_us: r.mcu_us,
+                        host_ts_ns: Some(r.host_ts_ns),
+                    })
+                    .collect();
+            }
+        }
+        // Only the most recent time window / 300 anchors participate in the
+        // fit: stale history from an earlier MCU boot must not be mixed into
+        // the OLS pairing.
+        let anchors = sync_align::window_sync_anchors(&anchors, 300);
         Some(sync_align::align_sync_with_rtt(&pulses, &anchors, sample_rate_hz))
     }
 
@@ -1274,6 +1360,7 @@ impl WorkspaceRuntime {
         time_offset_ns: i64,
         time_scale: f64,
         sample_rate_hz: Option<f64>,
+        spi_mode: Option<u8>,
     ) -> Result<
         (
             storage::DigitalImportStats,
@@ -1354,7 +1441,7 @@ impl WorkspaceRuntime {
             .iter()
             .map(|t| (t.ts_ns, t.mask))
             .collect();
-        let decode = pipeline::protocol::decode_all(&raw, &bits);
+        let decode = pipeline::protocol::decode_all(&raw, &bits, spi_mode);
         for frame in &decode.frames {
             let ts = align_ts(frame.ts_ns, anchor_ns, time_offset_ns, time_scale);
             let flags = serde_json::to_string(&frame.flags).unwrap_or_else(|_| "[]".into());
@@ -1425,6 +1512,7 @@ impl WorkspaceRuntime {
                             capture_start_ns,
                             1.0,
                             Some(lc.sample_rate_hz.unwrap_or(24_000_000) as f64),
+                            lc.spi_mode,
                         ) {
                             Err(e) => json!({
                                 "backend": backend_name,
@@ -1854,6 +1942,35 @@ impl WorkspaceRuntime {
             }
         }
         let ring = self.ring.lock().unwrap();
+        let configured_endpoints: Vec<String> = cfg
+            .devices
+            .iter()
+            .flat_map(|d| d.ports.iter().map(move |p| format!("{}.{}", d.id, p.port_id)))
+            .collect();
+        let hardware_online = configured_endpoints.iter().any(|ep| {
+            snap.ports
+                .iter()
+                .any(|p| p.endpoint_id.0 == *ep && p.actual_state == ActualState::Connected)
+        });
+        let hardware = if configured_endpoints.is_empty() {
+            None
+        } else {
+            Some(if hardware_online { "online" } else { "offline" }.to_string())
+        };
+        let hist_stats = self.store.meta().history_stats().ok();
+        let has_history = hist_stats
+            .as_ref()
+            .map(|h| {
+                h.samples > 0
+                    || h.events > 0
+                    || h.protocol_frames > 0
+                    || h.sync_anchors > 0
+                    || h.action_log > 0
+                    || h.segments > 0
+            })
+            .unwrap_or(false);
+        let offline_with_history = hardware.as_deref() == Some("offline") && has_history;
+        let mut live_logs_any = false;
         let mut focus_window = format!("last {window_sec:.1}s");
         let mut focus_device: Option<String> = None;
         let mut focus_ann: Option<Annotation> = None;
@@ -1892,6 +2009,9 @@ impl WorkspaceRuntime {
                 ring.recent_logs_for_device(&dev.id, window_ns, now_ns)
             };
             let mut anomalies = detect_anomalies(&entries, 8);
+            if !entries.iter().all(|e| is_port_status_line(&e.text)) {
+                live_logs_any = true;
+            }
             if let Some(ann) = &focus_ann {
                 if ann.device_id.as_deref() == Some(dev.id.as_str()) || ann.device_id.is_none() {
                     let a = format!("ANNOTATION: {}", ann.label);
@@ -1918,7 +2038,11 @@ impl WorkspaceRuntime {
                     .find(|p| p.endpoint_id.0 == ep)
                     .map(|p| p.actual_state)
                 {
-                    if matches!(actual, ActualState::Error | ActualState::Offline) {
+                    let suppress_offline =
+                        matches!(actual, ActualState::Offline) && offline_with_history;
+                    if !suppress_offline
+                        && matches!(actual, ActualState::Error | ActualState::Offline)
+                    {
                         let msg = format!("PORT {ep}: {actual:?}");
                         if !anomalies.contains(&msg) {
                             anomalies.push(msg);
@@ -1935,7 +2059,22 @@ impl WorkspaceRuntime {
             } else {
                 6
             };
-            let logs = fold_logs(&entries, max_log_lines);
+            let logs = if entries.iter().all(|e| is_port_status_line(&e.text)) && has_history {
+                let mut tail = self
+                    .store
+                    .tail_log_lines(&dev.id, max_log_lines * 2)
+                    .unwrap_or_default();
+                if tail.len() > max_log_lines {
+                    tail.drain(..tail.len() - max_log_lines);
+                }
+                if tail.is_empty() {
+                    fold_logs(&entries, max_log_lines)
+                } else {
+                    tail
+                }
+            } else {
+                fold_logs(&entries, max_log_lines)
+            };
             devices.push(DeviceSummary {
                 device_id: dev.id.clone(),
                 alias: dev.display_alias().to_string(),
@@ -2096,21 +2235,20 @@ impl WorkspaceRuntime {
         // assuming the session is new.
         // Only live ring *data* counts: transient port-state anomalies (e.g. a
         // port still Offline right after open) must not hide an empty ring.
-        let ring_empty = devices.iter().all(|d| d.logs.is_empty())
-            && digital_edges.is_none()
-            && spectral_hints.is_none();
-        let history = self
-            .store
-            .meta()
-            .history_stats()
-            .ok()
+        let ring_empty =
+            !live_logs_any && digital_edges.is_none() && spectral_hints.is_none();
+        let history = hist_stats
             .filter(|h| {
-                h.protocol_frames > 0
+                h.samples > 0
+                    || h.events > 0
+                    || h.protocol_frames > 0
                     || h.sync_anchors > 0
                     || h.action_log > 0
                     || h.segments > 0
             })
             .map(|h| core_model::HistoryHint {
+                samples: h.samples,
+                events: h.events,
                 protocol_frames: h.protocol_frames,
                 sync_anchors: h.sync_anchors,
                 action_log: h.action_log,
@@ -2118,6 +2256,11 @@ impl WorkspaceRuntime {
                 last_ts_ns: h.last_ts_ns,
                 ring_empty,
             });
+        let offline_hint = if offline_with_history {
+            Some("hardware offline; .spt history: bench_sql / bench_spectrum / export".into())
+        } else {
+            None
+        };
         let mut summary = ObserveSummary {
             state_rev: snap.state_rev,
             focus_window,
@@ -2127,6 +2270,8 @@ impl WorkspaceRuntime {
             sync,
             logic_watch,
             history,
+            hardware,
+            offline_hint,
             truncated: false,
         };
         summary.enforce_budget(OBSERVE_MAX_BYTES);
@@ -2719,6 +2864,7 @@ impl WorkspaceRuntime {
                                 capture_start_ns,
                                 1.0,
                                 Some(lc.sample_rate_hz.unwrap_or(24_000_000) as f64),
+                                lc.spi_mode,
                             ) {
                                 Ok((stats, decode, eff_anchor_ns, eff_offset_ns, eff_scale)) => json!({
                                     "backend": backend_name,
@@ -2869,6 +3015,7 @@ impl WorkspaceRuntime {
             "import_vcd" => self.control_import_digital(device_id, &params, true),
             "import_csv" => self.control_import_digital(device_id, &params, false),
             "capture_logic" => self.control_capture_logic(device_id, &params),
+            "export" => self.control_export(&params),
             "lock" => {
                 self.set_human_lock(true);
                 Ok(json!({
@@ -2890,7 +3037,7 @@ impl WorkspaceRuntime {
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown bench_control action `{other}`"),
-                "Use one of: scan, apply_config, import_vcd, import_csv, capture_logic, update_note, add_annotation, lock, unlock, pause, resume.",
+                "Use one of: scan, apply_config, import_vcd, import_csv, capture_logic, export, update_note, add_annotation, lock, unlock, pause, resume.",
             )),
         }
     }
@@ -2967,6 +3114,92 @@ impl WorkspaceRuntime {
         }))
     }
 
+    /// Stream `samples` | `events` | `frames` to CSV / JSONL. Bypasses the
+    /// `bench_sql` 64 KB response cap by writing directly to a file.
+    pub fn control_export(&self, params: &Value) -> Result<Value, BenchError> {
+        let table = params
+            .get("table")
+            .or_else(|| params.get("kind"))
+            .or_else(|| params.get("dataset"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid_param("export requires `table` (samples|events|frames)"))?
+            .to_ascii_lowercase();
+        if !matches!(table.as_str(), "samples" | "events" | "frames") {
+            return Err(invalid_param("export table must be samples|events|frames"));
+        }
+        let format = params
+            .get("format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("csv")
+            .to_ascii_lowercase();
+        if !matches!(format.as_str(), "csv" | "jsonl") {
+            return Err(invalid_param("export format must be csv|jsonl"));
+        }
+        let path = if let Some(p) = params
+            .get("path")
+            .or_else(|| params.get("out"))
+            .or_else(|| params.get("output"))
+            .and_then(|v| v.as_str())
+        {
+            resolve_relative(&self.workspace_path, p)
+        } else {
+            self.store
+                .dir()
+                .join("exports")
+                .join(format!("{table}.{format}"))
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    format!("cannot create export directory: {e}"),
+                    "Check workspace permissions.",
+                )
+            })?;
+        }
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.max(1) as usize);
+        let query = storage::ExportQuery {
+            table: table.clone(),
+            format: format.clone(),
+            since_ns: params.get("since_ns").and_then(|v| v.as_i64()),
+            until_ns: params.get("until_ns").and_then(|v| v.as_i64()),
+            limit,
+        };
+        let started = Instant::now();
+        self.store.flush()?;
+        let file = std::fs::File::create(&path).map_err(|e| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("cannot create export file {}: {e}", path.display()),
+                "Pass a writable `path` relative to workspace.toml or absolute.",
+            )
+        })?;
+        let mut writer = std::io::BufWriter::new(file);
+        let stats = storage::export_table(&self.store, &query, &mut writer)?;
+        use std::io::Write;
+        writer.flush().map_err(|e| {
+            BenchError::new(
+                ErrorCode::ProbeBusy,
+                format!("export flush failed: {e}"),
+                "Check disk space and retry.",
+            )
+        })?;
+        Ok(json!({
+            "action": "export",
+            "exported": true,
+            "table": stats.table,
+            "format": stats.format,
+            "path": path.display().to_string(),
+            "rows": stats.rows,
+            "bytes": stats.bytes,
+            "truncated": stats.truncated,
+            "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
     /// Read-only logic analyzer capture (never touches MCU state, no grant).
     fn control_capture_logic(
         self: &Arc<Self>,
@@ -3006,6 +3239,12 @@ impl WorkspaceRuntime {
         let mut lc_eff = lc.clone();
         if let Some(rate) = params.get("sample_rate_hz").and_then(|v| v.as_u64()) {
             lc_eff.sample_rate_hz = Some(rate);
+        }
+        if let Some(mode) = params.get("spi_mode").and_then(|v| v.as_u64()) {
+            if mode > 3 {
+                return Err(invalid_param("spi_mode must be 0..3"));
+            }
+            lc_eff.spi_mode = Some(mode as u8);
         }
         let _guard = self.begin_logic_capture(Self::watch_wait_ms(&lc_eff))?;
         let tag = format!("ctl-{}", self.clock.now_ns());
@@ -3089,6 +3328,16 @@ impl WorkspaceRuntime {
                     .as_ref()
                     .and_then(|lc| lc.sample_rate_hz.map(|r| r as f64))
             });
+        let spi_mode = params
+            .get("spi_mode")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8)
+            .or_else(|| cfg.logic_capture.as_ref().and_then(|lc| lc.spi_mode));
+        if let Some(mode) = spi_mode {
+            if mode > 3 {
+                return Err(invalid_param("spi_mode must be 0..3"));
+            }
+        }
         let (stats, decode, eff_anchor_ns, eff_time_offset_ns, eff_time_scale) = self
             .ingest_digital_import_with_sync(
                 &import,
@@ -3096,6 +3345,7 @@ impl WorkspaceRuntime {
                 time_offset_ns,
                 time_scale,
                 sample_rate_hz,
+                spi_mode,
             )?;
         let aligned_start = align_ts(
             import.start_ts_ns,
@@ -3288,6 +3538,20 @@ impl WorkspaceRuntime {
             "device_count": new_cfg.devices.len(),
         }))
     }
+}
+
+fn host_epoch_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+fn is_port_status_line(text: &str) -> bool {
+    let t = text.trim();
+    t == "port connected"
+        || t.starts_with("WARN: port open failed:")
+        || t.starts_with("WARN: port read failed:")
 }
 
 fn align_ts(ts_ns: i64, anchor_ns: i64, time_offset_ns: i64, time_scale: f64) -> i64 {

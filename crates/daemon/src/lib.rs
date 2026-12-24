@@ -252,6 +252,7 @@ mod tests {
             sample_rate_hz: Some(24_000_000),
             channels: Some("D1=UART_TX,D2=SYNC".into()),
             binary: None,
+            spi_mode: None,
             duration_ms: Some(900),
             auto_capture_interval_ms: None,
         };

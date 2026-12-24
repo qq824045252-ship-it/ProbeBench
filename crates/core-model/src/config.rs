@@ -159,6 +159,10 @@ pub struct LogicCaptureConfig {
     /// Optional external CLI binary override (defaults to `sigrok-cli` on PATH).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
+    /// Optional SPI clock mode (0..3) for protocol decoding: CPOL/CPHA.
+    /// Mode 1 and 2 sample on the falling SCLK edge; mode 0 and 3 on rising.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spi_mode: Option<u8>,
     /// Optional capture window in milliseconds for `--with-logic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -273,6 +277,17 @@ impl WorkspaceConfig {
                 }
             }
         }
+        if let Some(lc) = &self.logic_capture {
+            if let Some(mode) = lc.spi_mode {
+                if mode > 3 {
+                    return Err(BenchError::new(
+                        ErrorCode::WorkspaceNotFound,
+                        format!("invalid [logic_capture] spi_mode `{mode}` (expected 0..3)"),
+                        "Set `spi_mode` to 0, 1, 2 or 3 in workspace.toml.",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -351,4 +366,24 @@ mod tests {
         // PortConfig doesn't derive Default; construct explicitly in helper below.
         assert_eq!(cfg.validate().unwrap_err().code, ErrorCode::WorkspaceNotFound);
     }
+
+    #[test]
+    fn config_accepts_spi_mode_0_to_3_and_rejects_out_of_range() {
+        let mut cfg = WorkspaceConfig::default();
+        cfg.logic_capture = Some(LogicCaptureConfig {
+            backend: "sigrok-cli".into(),
+            driver: None,
+            sample_rate_hz: None,
+            channels: None,
+            binary: None,
+            spi_mode: Some(2),
+            duration_ms: None,
+            auto_capture_interval_ms: None,
+        });
+        cfg.validate().unwrap();
+        cfg.logic_capture.as_mut().unwrap().spi_mode = Some(4);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.detail.contains("spi_mode"), "{err:?}");
+    }
+
 }

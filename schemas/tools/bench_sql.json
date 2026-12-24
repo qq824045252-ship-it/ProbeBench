@@ -1,14 +1,27 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "bench_sql",
-  "description": "ReadOnly DuckDB query after hot_tail flush. Tables/views: action_log, protocol_frames, sync_anchors, annotations, segment_index, samples/events/uniform/digital, v_digital_aligned, v_frame_pins (frames joined with aligned pin levels), v_diag_summary (one-row counts/latest timestamps). Results are capped by limit and 64 KB.",
+  "description": "ReadOnly DuckDB query after hot_tail flush. Tables/views: action_log, protocol_frames, sync_anchors (with host_ts_ns), annotations, segment_index, samples/events/uniform/digital, v_digital_aligned, v_frame_pins (frames joined with aligned pin levels via native ASOF LEFT JOIN), v_diag_summary (one-row counts/latest timestamps). Results are capped by limit and 64 KB.",
   "type": "object",
   "x-permission": "ReadOnly",
-  "required": ["sql"],
+  "required": [
+    "sql"
+  ],
   "properties": {
-    "sql": { "type": "string", "description": "Single read-only SELECT/WITH/DESCRIBE/SHOW/EXPLAIN query." },
-    "limit": { "type": "integer", "default": 200, "minimum": 1, "maximum": 2000 },
-    "workspace": { "type": "string", "description": "Optional explicit workspace.toml path." }
+    "sql": {
+      "type": "string",
+      "description": "Single read-only SELECT/WITH/DESCRIBE/SHOW/EXPLAIN query."
+    },
+    "limit": {
+      "type": "integer",
+      "default": 200,
+      "minimum": 1,
+      "maximum": 2000
+    },
+    "workspace": {
+      "type": "string",
+      "description": "Optional explicit workspace.toml path."
+    }
   },
   "additionalProperties": false
 }

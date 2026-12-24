@@ -136,6 +136,7 @@ fn run() -> CliResult {
         "mcp" => cmd_mcp(rest),
         "sql" => cmd_sql(rest),
         "spectrum" => cmd_spectrum(rest),
+        "export" => cmd_export(rest),
         other => Err(usage_error(&format!("unknown subcommand `{other}`"))),
     }
 }
@@ -306,6 +307,90 @@ fn cmd_spectrum(args: &[String]) -> CliResult {
     )
 }
 
+fn cmd_export(args: &[String]) -> CliResult {
+    let mut table = None;
+    let mut format = None;
+    let mut out = None;
+    let mut since_ns = None;
+    let mut until_ns = None;
+    let mut limit = None;
+    let mut workspace = None;
+    let mut socket = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (key, inline) = split_flag(&args[i]);
+        match key {
+            "--table" | "--kind" | "--dataset" => {
+                table = Some(next_value(args, &mut i, inline)?)
+            }
+            "--format" => format = Some(next_value(args, &mut i, inline)?),
+            "--out" | "--output" | "--path" => {
+                out = Some(next_value(args, &mut i, inline)?)
+            }
+            "--since-ns" => {
+                since_ns = Some(
+                    next_value(args, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--since-ns must be integer ns"))?,
+                )
+            }
+            "--until-ns" => {
+                until_ns = Some(
+                    next_value(args, &mut i, inline)?
+                        .parse::<i64>()
+                        .map_err(|_| usage_error("--until-ns must be integer ns"))?,
+                )
+            }
+            "--limit" => {
+                limit = Some(
+                    next_value(args, &mut i, inline)?
+                        .parse::<u64>()
+                        .map_err(|_| usage_error("--limit must be an integer"))?,
+                )
+            }
+            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
+            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
+            other => return Err(usage_error(&format!("unknown export flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let table = table.ok_or_else(|| {
+        usage_error("export requires --table <samples|events|frames> (aliases: --kind/--dataset)")
+    })?;
+    let mut params = json!({
+        "table": table,
+        "format": format.unwrap_or_else(|| "csv".to_string()),
+    });
+    if let Some(out) = out {
+        params["out"] = json!(out);
+    }
+    if let Some(since) = since_ns {
+        params["since_ns"] = json!(since);
+    }
+    if let Some(until) = until_ns {
+        params["until_ns"] = json!(until);
+    }
+    if let Some(limit) = limit {
+        params["limit"] = json!(limit);
+    }
+    let ws = resolve_cli_workspace(workspace, true)?.expect("required workspace");
+    let socket = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
+    let cp = ControlParams {
+        action: "export".to_string(),
+        device_id: None,
+        params,
+        workspace: None,
+    };
+    dispatch(
+        &socket,
+        RpcEnvelope::new(
+            "control",
+            Some(ws.to_string_lossy().into_owned()),
+            serde_json::to_value(cp).unwrap(),
+        ),
+    )
+}
+
 fn cmd_act(args: &[String]) -> CliResult {
     let mut device_id = None;
     let mut action = None;
@@ -400,6 +485,7 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let mut sample_rate_hz = None;
     let mut channels = None;
     let mut duration_ms = None;
+    let mut spi_mode = None;
     let mut i = 0;
     while i < rest.len() {
         let (key, inline) = split_flag(&rest[i]);
@@ -469,6 +555,13 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                         .map_err(|_| usage_error("--duration-ms must be an integer"))?,
                 )
             }
+            "--spi-mode" => {
+                spi_mode = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<u8>()
+                        .map_err(|_| usage_error("--spi-mode must be 0..3"))?,
+                )
+            }
             other => return Err(usage_error(&format!("unknown ctl flag `{other}`"))),
         }
         i += 1;
@@ -530,6 +623,12 @@ fn cmd_ctl(args: &[String]) -> CliResult {
             if let Some(r) = sample_rate_hz {
                 p["sample_rate_hz"] = json!(r as u64);
             }
+            if let Some(m) = spi_mode {
+                if m > 3 {
+                    return Err(usage_error("--spi-mode must be 0..3"));
+                }
+                p["spi_mode"] = json!(m);
+            }
             ("capture_logic", p, true)
         }
         "import-vcd" | "import-csv" => {
@@ -552,6 +651,12 @@ fn cmd_ctl(args: &[String]) -> CliResult {
             }
             if let Some(c) = channels.clone() {
                 p["channels"] = json!(c);
+            }
+            if let Some(m) = spi_mode {
+                if m > 3 {
+                    return Err(usage_error("--spi-mode must be 0..3"));
+                }
+                p["spi_mode"] = json!(m);
             }
             (
                 if sub == "import-vcd" {
@@ -718,6 +823,8 @@ fn print_help() {
          \x20              [--filter-kind lowpass|highpass|bandpass --filter-cutoff-hz F [--filter-q Q]]\n\
          \x20              [--workspace PATH]\n\
          \x20 emb sql [--sql] <SELECT ...> [--limit N] [--workspace PATH]\n\
+         \x20 emb export --table samples|events|frames [--format csv|jsonl] [--out FILE]\n\
+         \x20            [--since-ns N] [--until-ns N] [--limit N] [--workspace PATH]\n\
          \x20 emb act --device-id <dev> --action <tx|repl_exec|flash|reset|release_probe|reattach>\n\
          \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\
          \x20         [--with-logic] [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\

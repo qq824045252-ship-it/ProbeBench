@@ -49,9 +49,16 @@ fn bit_at(mask: u64, bit: u8) -> bool {
     (mask >> bit) & 1 == 1
 }
 
-/// Decode SPI words. Uses `CS` (active low) if present, otherwise continuous
-/// 8-bit framing on `SCLK` rising edges.
-pub fn decode_spi(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec<DecodedFrame> {
+/// Decode SPI words. `spi_mode` selects the CPOL/CPHA sampling edge (0..3,
+/// default 0): modes 0/3 sample on rising SCLK edges, modes 1/2 on falling
+/// edges (e.g. DAC8563 mode 1, AD7789 mode 3). Uses `CS` (active low) if
+/// present, otherwise continuous 8-bit framing; if CS is already low at capture
+/// start, framing begins active.
+pub fn decode_spi(
+    transitions: &[(i64, u64)],
+    bits: &HashMap<String, u8>,
+    spi_mode: Option<u8>,
+) -> Vec<DecodedFrame> {
     let Some(sclk) = find_bit(bits, &["SCLK", "SCK", "CLK"]) else {
         return Vec::new();
     };
@@ -63,9 +70,15 @@ pub fn decode_spi(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec
     if transitions.is_empty() {
         return Vec::new();
     }
+    let mode = spi_mode.unwrap_or(0) & 0b11;
+    let sample_on_rising = mode == 0 || mode == 3;
     let mut frames = Vec::new();
     let mut prev_mask = transitions[0].1;
-    let mut active = cs.is_none();
+    // CS already low at capture start means the transfer is mid-flight.
+    let mut active = match cs {
+        Some(cs_bit) => !bit_at(prev_mask, cs_bit),
+        None => true,
+    };
     let mut bit_count = 0u32;
     let mut mosi_val = 0u8;
     let mut miso_val = 0u8;
@@ -86,7 +99,12 @@ pub fn decode_spi(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Vec
                 bit_count = 0;
             }
         }
-        if active && !prev_sclk && new_sclk {
+        let sample_edge = if sample_on_rising {
+            !prev_sclk && new_sclk
+        } else {
+            prev_sclk && !new_sclk
+        };
+        if active && sample_edge {
             mosi_val = (mosi_val << 1) | u8::from(bit_at(mask, mosi));
             if let Some(mb) = miso {
                 miso_val = (miso_val << 1) | u8::from(bit_at(mask, mb));
@@ -328,8 +346,12 @@ pub fn decode_uart(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Ve
 }
 
 /// Run all available protocol decoders and return frames sorted by timestamp.
-pub fn decode_all(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> ProtocolDecode {
-    let mut frames = decode_spi(transitions, bits);
+pub fn decode_all(
+    transitions: &[(i64, u64)],
+    bits: &HashMap<String, u8>,
+    spi_mode: Option<u8>,
+) -> ProtocolDecode {
+    let mut frames = decode_spi(transitions, bits, spi_mode);
     let i2c = decode_i2c(transitions, bits);
     let uart = decode_uart(transitions, bits);
     let spi_words = frames.len();
@@ -392,7 +414,7 @@ mod tests {
     #[test]
     fn spi_decodes_words_with_cs_framing() {
         let wave = spi_waveform(&[(0xA5, 0x5A), (0x3C, 0xC3)]);
-        let frames = decode_spi(&wave, &bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]));
+        let frames = decode_spi(&wave, &bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]), None);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].bytes, vec![0xA5, 0x5A]);
         assert_eq!(frames[1].bytes, vec![0x3C, 0xC3]);
@@ -526,9 +548,102 @@ mod tests {
         let d = decode_all(
             &wave,
             &bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]),
+            None,
         );
         assert_eq!(d.spi_words, 1);
         assert_eq!(d.frames.len(), 1);
         assert!(d.frames.windows(2).all(|w| w[0].ts_ns <= w[1].ts_ns));
     }
+
+    /// SPI mode 1/2 waveform: SCLK idles high, data is sampled on the falling
+    /// edge. CS goes low first, then per-bit SCLK falls (sample) and rises.
+    fn spi_falling_waveform(words: &[(u8, u8)]) -> Vec<(i64, u64)> {
+        // CS=0, SCLK=1, MOSI=2, MISO=3; idle SCLK high.
+        let mut mask = 0b0001 | 0b0010;
+        let mut out = vec![(0i64, mask)];
+        let mut t = 10i64;
+        mask &= !0b0001; // CS low
+        out.push((t, mask));
+        t += 10;
+        for &(mosi, miso) in words {
+            for b in (0..8).rev() {
+                if (mosi >> b) & 1 == 1 {
+                    mask |= 1 << 2;
+                } else {
+                    mask &= !(1 << 2);
+                }
+                if (miso >> b) & 1 == 1 {
+                    mask |= 1 << 3;
+                } else {
+                    mask &= !(1 << 3);
+                }
+                // SCLK falling edge -> sample point for modes 1/2.
+                mask &= !0b0010;
+                out.push((t, mask));
+                t += 10;
+                // SCLK rising edge -> shift point.
+                mask |= 0b0010;
+                out.push((t, mask));
+                t += 10;
+            }
+        }
+        mask |= 0b0001;
+        out.push((t, mask));
+        out
+    }
+
+    #[test]
+    fn spi_mode_1_and_2_sample_on_falling_edge() {
+        let wave = spi_falling_waveform(&[(0x18, 0x00), (0xFF, 0x5A)]);
+        let b = bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]);
+        for mode in [Some(1u8), Some(2u8)] {
+            let frames = decode_spi(&wave, &b, mode);
+            assert_eq!(frames.len(), 2, "mode {mode:?}: {frames:?}");
+            assert_eq!(frames[0].bytes, vec![0x18, 0x00], "{frames:?}");
+            assert_eq!(frames[1].bytes, vec![0xFF, 0x5A], "{frames:?}");
+            assert!(frames[0].summary.contains("MOSI=0x18"), "{}", frames[0].summary);
+        }
+        // Mode 0/3 samples on rising edges, i.e. 10 ns later on this waveform,
+        // so the decoded bytes match but the sample timestamp differs.
+        let mode1_frames = decode_spi(&wave, &b, Some(1));
+        let frames0 = decode_spi(&wave, &b, Some(0));
+        assert_eq!(frames0.len(), 2, "{frames0:?}");
+        assert_ne!(frames0[0].ts_ns, mode1_frames[0].ts_ns, "mode 0 must sample on rising edge");
+    }
+
+    #[test]
+    fn spi_mode_3_samples_on_rising_edge() {
+        let wave = spi_waveform(&[(0xA5, 0x5A)]);
+        let b = bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2), ("MISO", 3)]);
+        let frames = decode_spi(&wave, &b, Some(3));
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0].bytes, vec![0xA5, 0x5A], "{frames:?}");
+    }
+
+    #[test]
+    fn spi_cs_low_at_capture_start_still_frames() {
+        // Capture starts mid-transfer with CS already low: the first transition
+        // is a SCLK edge, not a CS falling edge.
+        let mut mask = 0b0110u64; // SCLK=1, MOSI=0, MISO=0, CS=0
+        let mut wave = vec![(0i64, mask)];
+        let mut t = 10i64;
+        for b in (0..8).rev() {
+            if (0x3Cu8 >> b) & 1 == 1 {
+                mask |= 1 << 2;
+            } else {
+                mask &= !(1 << 2);
+            }
+            mask &= !0b0010; // falling edge sample
+            wave.push((t, mask));
+            t += 10;
+            mask |= 0b0010; // rising edge
+            wave.push((t, mask));
+            t += 10;
+        }
+        let b = bits(&[("CS", 0), ("SCLK", 1), ("MOSI", 2)]);
+        let frames = decode_spi(&wave, &b, Some(1));
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0].bytes[0], 0x3C, "{frames:?}");
+    }
+
 }

@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 pub struct RttSyncAnchor {
     pub seq: u32,
     pub mcu_us: u64,
+    /// Host receive time of the `@SYNC` line (ns, session clock). Used to bound
+    /// the fitting window so anchors from an earlier MCU power cycle (same
+    /// mcu_us range, interleaved with the current boot) are excluded.
+    #[serde(default)]
+    pub host_ts_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -80,6 +85,7 @@ pub fn parse_rtt_sync_line(line: &str) -> Option<RttSyncAnchor> {
     Some(RttSyncAnchor {
         seq: seq?,
         mcu_us: mcu_us?,
+        host_ts_ns: None,
     })
 }
 
@@ -124,6 +130,44 @@ pub fn extract_sync_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<Lo
         }
     }
     out
+}
+
+/// Bound the anchor set used for fitting: keep only the most recent time
+/// window (last `max_n` anchors by host receive time) and, when a host time
+/// discontinuity in `mcu_us` reveals an MCU reset, drop all anchors from the
+/// previous boot before ordering the remaining anchors by `mcu_us`.
+pub fn window_sync_anchors(anchors: &[RttSyncAnchor], max_n: usize) -> Vec<RttSyncAnchor> {
+    if anchors.is_empty() || max_n == 0 {
+        return Vec::new();
+    }
+    let mut sorted = anchors.to_vec();
+    let has_host = sorted.iter().any(|a| a.host_ts_ns.is_some());
+    if has_host {
+        sorted.sort_by_key(|a| (a.host_ts_ns.unwrap_or(i64::MIN), a.seq));
+        // Within one MCU boot `mcu_us` increases with host time. A decrease
+        // while walking arrival order marks a reset: keep only the suffix
+        // after the last reset.
+        let mut boot_start = 0usize;
+        for i in 1..sorted.len() {
+            if sorted[i].mcu_us < sorted[i - 1].mcu_us {
+                boot_start = i;
+            }
+        }
+        if boot_start > 0 {
+            sorted = sorted.split_off(boot_start);
+        }
+        if sorted.len() > max_n {
+            sorted.drain(..sorted.len() - max_n);
+        }
+        sorted.sort_by_key(|a| (a.mcu_us, a.seq));
+        return sorted;
+    }
+    // Legacy anchors without host timestamps: order/cap by mcu_us.
+    sorted.sort_by_key(|a| (a.mcu_us, a.seq));
+    if sorted.len() > max_n {
+        sorted.drain(..sorted.len() - max_n);
+    }
+    sorted
 }
 
 /// Align hardware sync pulses (e.g. PA2 -> analyzer SYNC channel) with RTT `@SYNC` anchors.
@@ -368,6 +412,7 @@ mod tests {
             anchors.push(RttSyncAnchor {
                 seq,
                 mcu_us: 1_000_000 + seq as u64 * 200_000,
+                host_ts_ns: None,
             });
         }
         // Logic analyzer capture starts at mcu_us = 1_000_000 - 100_000 = 900_000.
@@ -404,12 +449,67 @@ mod tests {
     }
 
     #[test]
+    fn window_sync_anchors_drops_previous_mcu_boot() {
+        let mut anchors = Vec::new();
+        // Old MCU boot: host 1..9s, mcu 5_000_000 + seq*200_000.
+        for seq in 0..8u32 {
+            anchors.push(RttSyncAnchor {
+                seq,
+                mcu_us: 5_000_000 + seq as u64 * 200_000,
+                host_ts_ns: Some((seq as i64 + 1) * 1_000_000_000),
+            });
+        }
+        // Reset, then new MCU boot: host 20..28s, mcu restarts near 100_000.
+        for seq in 0..8u32 {
+            anchors.push(RttSyncAnchor {
+                seq,
+                mcu_us: 100_000 + seq as u64 * 200_000,
+                host_ts_ns: Some((seq as i64 + 20) * 1_000_000_000),
+            });
+        }
+        let windowed = window_sync_anchors(&anchors, 300);
+        assert_eq!(windowed.len(), 8, "{windowed:?}");
+        assert!(
+            windowed.iter().all(|a| a.mcu_us < 2_000_000),
+            "old boot leaked into fit: {windowed:?}"
+        );
+        assert!(windowed.windows(2).all(|w| w[0].mcu_us < w[1].mcu_us));
+
+        let fs = 1_000_000.0;
+        let offset_us = 50_000.0;
+        let scale = 1.0;
+        let pulses: Vec<LogicPulse> = windowed
+            .iter()
+            .map(|a| LogicPulse {
+                rise_sample: ((a.mcu_us as f64 - offset_us) / scale).round() as u64,
+                width_us: if a.seq % 4 == 0 { 20.0 } else { 5.0 },
+                is_wide: a.seq % 4 == 0,
+            })
+            .collect();
+        let res = align_sync_with_rtt(&pulses, &windowed, fs);
+        match res {
+            SyncAlignmentResult::Synced {
+                offset_us: off,
+                matched_anchors,
+                max_residual_us,
+                ..
+            } => {
+                assert!(matched_anchors >= 2);
+                assert!((off - offset_us).abs() < 2.0, "offset {off}");
+                assert!(max_residual_us < 1.0, "residual {max_residual_us}");
+            }
+            other => panic!("expected synced current boot, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_when_phase_pattern_does_not_match() {
         let fs = 1_000_000.0;
         let anchors: Vec<RttSyncAnchor> = (0..4)
             .map(|seq| RttSyncAnchor {
                 seq,
                 mcu_us: seq as u64 * 100_000,
+                host_ts_ns: None,
             })
             .collect();
         // All pulses wide -> first pulse matches seq 0 (wide) but later seq 1..3
@@ -493,7 +593,7 @@ mod tests {
         ];
         let anchors: Vec<RttSyncAnchor> = anchors_plain
             .iter()
-            .map(|&(seq, mcu_us)| RttSyncAnchor { seq, mcu_us })
+            .map(|&(seq, mcu_us)| RttSyncAnchor { seq, mcu_us , host_ts_ns: None })
             .collect();
         // (rise_sample, width_us) as seen by the logic analyzer at 1 MHz.
         let raw_pulses: &[(u64, f64)] = &[

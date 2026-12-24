@@ -48,6 +48,22 @@ impl SamplingTracker {
         self.nominal_hz
     }
 
+    /// Build a tracker from persisted/host-observed arrival timestamps (e.g.
+    /// offline `.spt` spectrum fallback) so `quality()` applies the same
+    /// effective-rate and jitter gates as a live stream.
+    pub fn from_arrival_ns(
+        nominal_hz: Option<f64>,
+        is_uniform: bool,
+        arrivals_ns: &[i64],
+    ) -> Self {
+        let mut tracker = Self::new(nominal_hz, is_uniform);
+        tracker.max_arrivals = arrivals_ns.len().max(512);
+        for ts in arrivals_ns {
+            tracker.record_frame(*ts);
+        }
+        tracker
+    }
+
     pub fn effective_hz(&self) -> f64 {
         self.compute_stats().0
     }

@@ -8,10 +8,12 @@ use crate::hot_tail::{
 use crate::meta::{
     ActionLogRow, AnnotationRow, DeviceRow, MetaDb, MinMaxRow, SegmentRecord,
 };
-use crate::parquet_store::{write_events_parquet, write_samples_parquet};
+use crate::parquet_store::{
+    for_each_event, for_each_sample, write_events_parquet, write_samples_parquet,
+};
 use crate::RecordingMode;
-use core_model::{BenchError, ErrorCode, RawEvent, SamplePoint};
-use std::collections::{BTreeMap, HashMap};
+use core_model::{BenchError, ErrorCode, Direction, RawEvent, SamplePoint};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -442,6 +444,141 @@ impl SptStore {
     pub fn list_segments(&self) -> Result<Vec<SegmentRecord>, BenchError> {
         self.meta.list_segments()
     }
+
+    /// Latest persisted samples for one endpoint/channel, inside a window
+    /// measured from the newest stored timestamp (the session clock resets on
+    /// daemon restart, so the wall-clock `now` is intentionally not used).
+    pub fn recent_samples_from_spt(
+        &self,
+        endpoint_id: &str,
+        channel_id: &str,
+        window_ns: i64,
+        max_points: usize,
+    ) -> Result<Vec<SamplePoint>, BenchError> {
+        self.flush()?;
+        let max_points = max_points.max(1);
+        let mut sample_segs: Vec<SegmentRecord> = self
+            .meta
+            .list_segments()?
+            .into_iter()
+            .filter(|s| s.kind == "samples")
+            .collect();
+        sample_segs.sort_by_key(|s| s.segment_seq);
+        let mut collected: Vec<SamplePoint> = Vec::new();
+        let mut newest_ts: Option<i64> = None;
+        let mut cutoff: Option<i64> = None;
+        for seg in sample_segs.iter().rev() {
+            if let Some(c) = cutoff {
+                if seg.end_ts_ns < c {
+                    break;
+                }
+            }
+            let path = self.dir.join(&seg.file_path);
+            if !path.is_file() {
+                continue;
+            }
+            let mut seg_max: Option<i64> = None;
+            for_each_sample(&path, |s| {
+                if s.endpoint_id.0 != endpoint_id || s.channel_id != channel_id {
+                    return Ok(true);
+                }
+                if let Some(c) = cutoff {
+                    if s.ts_ns < c {
+                        return Ok(true);
+                    }
+                }
+                if seg_max.map(|m| s.ts_ns > m).unwrap_or(true) {
+                    seg_max = Some(s.ts_ns);
+                }
+                collected.push(s);
+                Ok(true)
+            })?;
+            if let Some(m) = seg_max {
+                let new_max = newest_ts.map(|t| t.max(m)).unwrap_or(m);
+                newest_ts = Some(new_max);
+                let c = new_max.saturating_sub(window_ns.max(0));
+                cutoff = Some(c);
+                collected.retain(|s| s.ts_ns >= c);
+                if collected.len() > max_points * 2 {
+                    collected.sort_by_key(|s| s.ts_ns);
+                    let drop_n = collected.len() - max_points;
+                    collected.drain(..drop_n);
+                }
+                if collected.len() >= max_points {
+                    break;
+                }
+            }
+        }
+        collected.sort_by_key(|s| s.ts_ns);
+        if collected.len() > max_points {
+            let drop_n = collected.len() - max_points;
+            collected.drain(..drop_n);
+        }
+        Ok(collected)
+    }
+
+    /// Best-effort tail log lines for a device, rebuilt from persisted `events`
+    /// payloads (RX only), split on newlines. Used by `observe` when the RAM
+    /// ring is empty (e.g. after a daemon restart or hardware disconnect).
+    pub fn tail_log_lines(
+        &self,
+        device_id: &str,
+        max_lines: usize,
+    ) -> Result<Vec<String>, BenchError> {
+        if max_lines == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{device_id}.");
+        let mut event_segs: Vec<SegmentRecord> = self
+            .meta
+            .list_segments()?
+            .into_iter()
+            .filter(|s| s.kind == "events")
+            .collect();
+        event_segs.sort_by_key(|s| s.segment_seq);
+        let max_events = (max_lines * 8).clamp(64, 512);
+        let mut deque: VecDeque<RawEvent> = VecDeque::new();
+        let mut scanned = 0usize;
+        let mut bytes = 0usize;
+        for seg in event_segs.iter().rev() {
+            if scanned >= 8 || deque.len() >= max_events || bytes >= 128 * 1024 {
+                break;
+            }
+            let path = self.dir.join(&seg.file_path);
+            if !path.is_file() {
+                continue;
+            }
+            scanned += 1;
+            let mut seg_events: Vec<RawEvent> = Vec::new();
+            for_each_event(&path, |e| {
+                if e.endpoint_id.0 == device_id || e.endpoint_id.0.starts_with(&prefix) {
+                    seg_events.push(e);
+                }
+                Ok(true)
+            })?;
+            for e in seg_events.into_iter().rev() {
+                bytes += e.payload.len();
+                deque.push_front(e);
+                while deque.len() > max_events {
+                    deque.pop_front();
+                }
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        for e in &deque {
+            if matches!(e.dir, Direction::Rx) {
+                buf.extend_from_slice(&e.payload);
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(max_lines);
+        Ok(lines[start..].to_vec())
+    }
 }
 
 fn disk_free_bytes(path: &Path) -> Option<u64> {
@@ -505,6 +642,7 @@ fn seal_samples(
         start_ts_ns,
         end_ts_ns,
         byte_size,
+        row_count: samples.len() as u64,
     })?;
     for row in compute_minmax(samples) {
         meta.upsert_minmax(&row)?;
@@ -534,6 +672,7 @@ fn seal_events(
         start_ts_ns,
         end_ts_ns,
         byte_size,
+        row_count: events.len() as u64,
     })?;
     stats.segments_written += 1;
     stats.events_flushed += events.len();

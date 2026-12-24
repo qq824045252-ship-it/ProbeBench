@@ -556,6 +556,7 @@ impl SptStore {
             start_ts_ns,
             end_ts_ns,
             byte_size,
+            row_count: import.transitions.len() as u64,
         })?;
         Ok(DigitalImportStats {
             segment_seq: seq,

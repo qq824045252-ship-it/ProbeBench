@@ -207,6 +207,12 @@ pub struct DigitalEdgeSummary {
     pub endpoint_id: EndpointId,
     pub signal_name: String,
     pub transitions: u32,
+    /// `ch7_hw` when CH7 hardware sync calibration is active, otherwise omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_mode: Option<String>,
+    /// Max residual in microseconds for `ch7_hw` alignment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_residual_us: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

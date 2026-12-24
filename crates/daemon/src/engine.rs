@@ -16,6 +16,7 @@ use pipeline::decode::{DecodedChunk, ParserKind, StreamDecoder};
 use pipeline::ring::{detect_anomalies, fold_logs, Annotation, LogEntry, RamRing};
 use pipeline::sampling::SamplingTracker;
 use pipeline::state::StateActor;
+use pipeline::sync_align::{self, SyncAlignmentResult};
 use pipeline::write_queue::WriteQueue;
 use pipeline::{AuthGuard, GrantLevel};
 use serde::Serialize;
@@ -176,6 +177,66 @@ struct WorkerHandle {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SyncStatus {
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rms_residual_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_anchors: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_scale_us_per_sample: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl SyncStatus {
+    pub fn from_result(result: &SyncAlignmentResult) -> Self {
+        match result {
+            SyncAlignmentResult::Synced {
+                offset_us,
+                time_scale_us_per_sample,
+                matched_anchors,
+                max_residual_us,
+                rms_residual_us,
+            } => Self {
+                mode: "ch7_hw".into(),
+                residual_us: Some(*max_residual_us),
+                rms_residual_us: Some(*rms_residual_us),
+                matched_anchors: Some(*matched_anchors),
+                offset_us: Some(*offset_us),
+                time_scale_us_per_sample: Some(*time_scale_us_per_sample),
+                reason_code: None,
+                suggested_action: None,
+                detail: None,
+            },
+            SyncAlignmentResult::FallbackAsof {
+                reason_code,
+                suggested_action,
+                detail,
+            } => Self {
+                mode: "asof_fallback".into(),
+                residual_us: None,
+                rms_residual_us: None,
+                matched_anchors: None,
+                offset_us: None,
+                time_scale_us_per_sample: None,
+                reason_code: Some(reason_code.clone()),
+                suggested_action: Some(suggested_action.clone()),
+                detail: Some(detail.clone()),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ActionRecord {
     pub act_id: String,
     pub ts_ns: i64,
@@ -331,7 +392,11 @@ impl PortWorker {
                 }
             }
             for line in &chunk.lines {
-                ring.push_log(&self.endpoint_id, now_ns, line.clone());
+                if let Some(anchor) = sync_align::parse_rtt_sync_line(line) {
+                    ring.push_sync_anchor(anchor);
+                } else {
+                    ring.push_log(&self.endpoint_id, now_ns, line.clone());
+                }
             }
         }
         if !persisted_samples.is_empty() {
@@ -672,6 +737,7 @@ pub struct WorkspaceRuntime {
     symbols: Mutex<HashMap<String, ElfSymbolTable>>,
     resolved_watches: Mutex<HashMap<String, Vec<ResolvedWatchSymbol>>>,
     action_log: Mutex<Vec<ActionRecord>>,
+    sync_status: Mutex<HashMap<String, SyncStatus>>,
     next_act_id: AtomicU64,
     next_ann_id: AtomicU64,
     discovery_roots: DiscoveryRoots,
@@ -777,6 +843,7 @@ impl WorkspaceRuntime {
             symbols: Mutex::new(HashMap::new()),
             resolved_watches: Mutex::new(HashMap::new()),
             action_log: Mutex::new(Vec::new()),
+            sync_status: Mutex::new(HashMap::new()),
             next_act_id: AtomicU64::new(prior_acts),
             next_ann_id: AtomicU64::new(0),
             discovery_roots: roots,
@@ -1036,17 +1103,89 @@ impl WorkspaceRuntime {
         })
     }
 
-    fn ingest_digital_import(
+    fn try_ch7_sync(
+        &self,
+        import: &storage::DigitalImport,
+        sample_rate_hz: f64,
+    ) -> Option<SyncAlignmentResult> {
+        if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
+            return None;
+        }
+        let sync_bit = import
+            .signals
+            .iter()
+            .find(|(_, n)| {
+                let u = n.to_ascii_uppercase();
+                u.contains("SYNC") || u == "CH7" || u == "D7"
+            })
+            .map(|(b, _)| *b)
+            .or_else(|| import.signals.iter().find(|(b, _)| *b == 7).map(|(b, _)| *b))?;
+        let raw: Vec<(i64, u64)> = import
+            .transitions
+            .iter()
+            .map(|t| (t.ts_ns, t.mask))
+            .collect();
+        let pulses = sync_align::extract_pulses_from_transitions(&raw, sync_bit, sample_rate_hz);
+        let anchors = self.ring.lock().unwrap().sync_anchors();
+        Some(sync_align::align_ch7_with_rtt(&pulses, &anchors, sample_rate_hz))
+    }
+
+    fn ingest_digital_import_with_sync(
         &self,
         import: &storage::DigitalImport,
         anchor_ns: i64,
         time_offset_ns: i64,
         time_scale: f64,
+        sample_rate_hz: Option<f64>,
     ) -> Result<(storage::DigitalImportStats, pipeline::protocol::ProtocolDecode), BenchError> {
+        let mut anchor_ns = anchor_ns;
+        let mut time_offset_ns = time_offset_ns;
+        let mut time_scale = time_scale;
+        let mut synced_import: Option<storage::DigitalImport> = None;
+
+        if let Some(fs) = sample_rate_hz {
+            if let Some(result) = self.try_ch7_sync(import, fs) {
+                let status = SyncStatus::from_result(&result);
+                self.sync_status
+                    .lock()
+                    .unwrap()
+                    .insert(import.device_id.clone(), status);
+                if let SyncAlignmentResult::Synced {
+                    offset_us,
+                    time_scale_us_per_sample,
+                    ..
+                } = &result
+                {
+                    let mut remapped = import.clone();
+                    for t in &mut remapped.transitions {
+                        let idx = ((t.ts_ns.max(0) as f64) * fs / 1e9).round() as u64;
+                        let mcu_us = offset_us + time_scale_us_per_sample * idx as f64;
+                        t.ts_ns = (mcu_us * 1000.0).round() as i64;
+                    }
+                    remapped.start_ts_ns = remapped
+                        .transitions
+                        .iter()
+                        .map(|t| t.ts_ns)
+                        .min()
+                        .unwrap_or(0);
+                    remapped.end_ts_ns = remapped
+                        .transitions
+                        .iter()
+                        .map(|t| t.ts_ns)
+                        .max()
+                        .unwrap_or(remapped.start_ts_ns);
+                    anchor_ns = 0;
+                    time_offset_ns = 0;
+                    time_scale = 1.0;
+                    synced_import = Some(remapped);
+                }
+            }
+        }
+        let effective = synced_import.as_ref().unwrap_or(import);
         let stats = self
             .store
-            .import_digital(import, anchor_ns, time_offset_ns, time_scale)?;
-        let aligned: Vec<(i64, u64)> = import
+            .import_digital(effective, anchor_ns, time_offset_ns, time_scale)?;
+        let aligned: Vec<(i64, u64)> = effective
             .transitions
             .iter()
             .map(|t| {
@@ -1058,13 +1197,13 @@ impl WorkspaceRuntime {
             .collect();
         {
             let mut ring = self.ring.lock().unwrap();
-            ring.push_digital_batch(&import.device_id, import.bank_id, &aligned);
+            ring.push_digital_batch(&effective.device_id, effective.bank_id, &aligned);
         }
         let mut bits: HashMap<String, u8> = HashMap::new();
-        for (bit, name) in &import.signals {
+        for (bit, name) in &effective.signals {
             bits.insert(name.clone(), *bit);
         }
-        let raw: Vec<(i64, u64)> = import
+        let raw: Vec<(i64, u64)> = effective
             .transitions
             .iter()
             .map(|t| (t.ts_ns, t.mask))
@@ -1074,7 +1213,7 @@ impl WorkspaceRuntime {
             let ts = align_ts(frame.ts_ns, anchor_ns, time_offset_ns, time_scale);
             let flags = serde_json::to_string(&frame.flags).unwrap_or_else(|_| "[]".into());
             let _ = self.store.meta().insert_protocol_frame(
-                &import.device_id,
+                &effective.device_id,
                 &frame.protocol,
                 ts,
                 &frame.summary,
@@ -1087,6 +1226,13 @@ impl WorkspaceRuntime {
 
     pub fn live_context(&self) -> Value {
         let summary = self.observe(None, 10.0);
+        let sync_status: Vec<Value> = self
+            .sync_status
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dev, s)| json!({"device_id": dev, "sync": s}))
+            .collect();
         let spectral_hints = summary.spectral_hints.clone();
         let digital_edges = summary.digital_edges.clone();
         let action_rows = self.store.meta().list_action_log().unwrap_or_default();
@@ -1132,6 +1278,7 @@ impl WorkspaceRuntime {
             "digital_edges": digital_edges,
             "action_log": recent_actions,
             "protocol_frames": recent_frames,
+            "sync_status": sync_status,
         })
     }
 
@@ -1161,6 +1308,10 @@ impl WorkspaceRuntime {
 
     pub fn action_log(&self) -> Vec<ActionRecord> {
         self.action_log.lock().unwrap().clone()
+    }
+
+    pub fn sync_anchors(&self) -> Vec<pipeline::sync_align::RttSyncAnchor> {
+        self.ring.lock().unwrap().sync_anchors()
     }
 
     pub fn sampling_quality(&self, endpoint_id: &str) -> Option<SamplingQuality> {
@@ -1492,6 +1643,8 @@ impl WorkspaceRuntime {
                             endpoint_id: EndpointId(format!("{dev_id}.logic")),
                             signal_name: sig.signal_name.clone(),
                             transitions,
+                            sync_mode: None,
+                            sync_residual_us: None,
                         });
                         if digital_edges.len() >= 16 {
                             break;
@@ -1501,6 +1654,12 @@ impl WorkspaceRuntime {
                 if digital_edges.len() >= 16 {
                     break;
                 }
+            }
+        }
+        if let Some(status) = self.sync_status.lock().unwrap().values().next() {
+            if let Some(edge) = digital_edges.first_mut() {
+                edge.sync_mode = Some(status.mode.clone());
+                edge.sync_residual_us = status.residual_us;
             }
         }
         let digital_edges = if digital_edges.is_empty() {
@@ -2074,11 +2233,12 @@ impl WorkspaceRuntime {
                             .map(storage::parse_channel_map)
                             .filter(|m| !m.is_empty());
                         match storage::parse_vcd(&vcd_text, &dev.id, 0, channel_map.as_deref()) {
-                            Ok(import) => match self.ingest_digital_import(
+                            Ok(import) => match self.ingest_digital_import_with_sync(
                                 &import,
                                 0,
                                 capture_start_ns,
                                 1.0,
+                                Some(lc.sample_rate_hz.unwrap_or(24_000_000) as f64),
                             ) {
                                 Ok((stats, decode)) => json!({
                                     "backend": backend_name,
@@ -2089,6 +2249,7 @@ impl WorkspaceRuntime {
                                     "i2c_transactions": decode.i2c_transactions,
                                     "uart_bytes": decode.uart_bytes,
                                     "decoded_frames": decode.frames.len(),
+                                    "sync": self.sync_status.lock().unwrap().get(&dev.id).cloned(),
                                     "frames": decode.frames.iter().take(20).map(|f| json!({
                                         "protocol": f.protocol,
                                         "ts_ns": align_ts(f.ts_ns, 0, capture_start_ns, 1.0),
@@ -2364,10 +2525,24 @@ impl WorkspaceRuntime {
             .get("time_scale")
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
-        let (stats, decode) =
-            self.ingest_digital_import(&import, anchor_ns, time_offset_ns, time_scale)?;
+        let sample_rate_hz = params
+            .get("sample_rate_hz")
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                cfg.logic_capture
+                    .as_ref()
+                    .and_then(|lc| lc.sample_rate_hz.map(|r| r as f64))
+            });
+        let (stats, decode) = self.ingest_digital_import_with_sync(
+            &import,
+            anchor_ns,
+            time_offset_ns,
+            time_scale,
+            sample_rate_hz,
+        )?;
         let aligned_start = align_ts(import.start_ts_ns, anchor_ns, time_offset_ns, time_scale);
         let aligned_end = align_ts(import.end_ts_ns, anchor_ns, time_offset_ns, time_scale);
+        let sync = self.sync_status.lock().unwrap().get(&dev_id).cloned();
         Ok(json!({
             "imported": true,
             "format": if is_vcd { "vcd" } else { "csv" },
@@ -2381,6 +2556,7 @@ impl WorkspaceRuntime {
             "end_ts_ns": import.end_ts_ns,
             "aligned_start_ts_ns": aligned_start,
             "aligned_end_ts_ns": aligned_end,
+            "sync": sync,
             "spi_words": decode.spi_words,
             "i2c_transactions": decode.i2c_transactions,
             "uart_bytes": decode.uart_bytes,

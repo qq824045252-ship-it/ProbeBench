@@ -1,0 +1,447 @@
+//! Stage 5 CH7 hardware sync alignment: parse RTT `@SYNC seq=... us=...`
+//! anchors, extract wide/narrow CH7 pulses from logic transitions, phase-lock
+//! on the 4-beat wide/narrow pattern and least-squares fit the logic analyzer
+//! sample clock to the MCU microsecond timebase (`< 1 us` residual gate).
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RttSyncAnchor {
+    pub seq: u32,
+    pub mcu_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LogicPulse {
+    pub rise_sample: u64,
+    pub width_us: f64,
+    pub is_wide: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode")]
+pub enum SyncAlignmentResult {
+    #[serde(rename = "ch7_hw")]
+    Synced {
+        offset_us: f64,
+        time_scale_us_per_sample: f64,
+        matched_anchors: usize,
+        max_residual_us: f64,
+        rms_residual_us: f64,
+    },
+    #[serde(rename = "asof_fallback")]
+    FallbackAsof {
+        reason_code: String,
+        suggested_action: String,
+        detail: String,
+    },
+}
+
+impl SyncAlignmentResult {
+    pub fn sample_to_mcu_us(&self, sample_idx: u64) -> Option<f64> {
+        match *self {
+            Self::Synced {
+                offset_us,
+                time_scale_us_per_sample,
+                ..
+            } => Some(offset_us + time_scale_us_per_sample * (sample_idx as f64)),
+            Self::FallbackAsof { .. } => None,
+        }
+    }
+
+    pub fn is_synced(&self) -> bool {
+        matches!(self, Self::Synced { .. })
+    }
+}
+
+/// Parse one RTT text line `@SYNC seq=<u32> us=<u64>`.
+///
+/// Firmware may also emit a 64-bit timestamp split as `us=<lo32> us_hi=<hi32>`
+/// because SEGGER's printf implementation only formats 32-bit integers.
+pub fn parse_rtt_sync_line(line: &str) -> Option<RttSyncAnchor> {
+    let rest = line.trim().strip_prefix("@SYNC ")?;
+    let mut seq: Option<u32> = None;
+    let mut mcu_us: Option<u64> = None;
+    let mut us_hi: Option<u64> = None;
+    for tok in rest.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("seq=") {
+            seq = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("us=") {
+            mcu_us = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("us_hi=") {
+            us_hi = v.parse().ok();
+        }
+    }
+    let mcu_us = match (mcu_us, us_hi) {
+        (Some(lo), Some(hi)) => Some((hi << 32) | lo),
+        (Some(lo), None) => Some(lo),
+        _ => None,
+    };
+    Some(RttSyncAnchor {
+        seq: seq?,
+        mcu_us: mcu_us?,
+    })
+}
+
+/// Parse all `@SYNC` lines from a slice of log lines.
+pub fn parse_rtt_sync_lines(lines: &[String]) -> Vec<RttSyncAnchor> {
+    let mut anchors: Vec<RttSyncAnchor> = lines
+        .iter()
+        .filter_map(|l| parse_rtt_sync_line(l))
+        .collect();
+    anchors.sort_by_key(|a| a.mcu_us);
+    anchors.dedup_by_key(|a| a.seq);
+    anchors
+}
+
+/// Extract valid sync pulses from CH7 transitions `(sample_idx, high)`.
+///
+/// Filters glitches `< 2 us` and stuck-high `> 80 us`. Pulses `>= 12 us` are
+/// wide (`seq % 4 == 0`, nominally 20 us); shorter valid pulses are narrow
+/// (nominally 5 us).
+pub fn extract_ch7_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<LogicPulse> {
+    if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rise: Option<u64> = None;
+    for &(idx, high) in edges {
+        if high {
+            if rise.is_none() {
+                rise = Some(idx);
+            }
+        } else if let Some(r) = rise.take() {
+            if idx > r {
+                let width_us = ((idx - r) as f64) * 1_000_000.0 / sample_rate_hz;
+                if (2.0..=80.0).contains(&width_us) {
+                    out.push(LogicPulse {
+                        rise_sample: r,
+                        width_us,
+                        is_wide: width_us >= 12.0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Align CH7 physical pulses with RTT `@SYNC` anchors.
+///
+/// Searches all valid 4-beat phases for the first pulse, matches anchors
+/// forward with a tolerance window based on nominal sample rate and crystal
+/// tolerance, fits `mcu_us = offset_us + scale * sample_idx` by ordinary least
+/// squares, and accepts only when the max residual is `< 1 us`.
+pub fn align_ch7_with_rtt(
+    pulses: &[LogicPulse],
+    anchors: &[RttSyncAnchor],
+    nominal_sample_rate_hz: f64,
+) -> SyncAlignmentResult {
+    if pulses.is_empty() {
+        return SyncAlignmentResult::FallbackAsof {
+            reason_code: "NO_SYNC_PULSE".into(),
+            suggested_action:
+                "将 WeAct CH7 飞线接至 MCU SYNC GPIO (PA2) 并共地，以启用 <1us 硬件对齐".into(),
+            detail: "CH7 未检测到有效同步脉冲，已降级为 Stage 2 ASOF JOIN (<200ms)".into(),
+        };
+    }
+    if pulses.len() < 2 || anchors.len() < 2 {
+        return SyncAlignmentResult::FallbackAsof {
+            reason_code: "INSUFFICIENT_ANCHORS".into(),
+            suggested_action:
+                "延长单次采样时长或缩短固件 SYNC 周期（建议 200ms），至少覆盖 2 个锚点".into(),
+            detail: format!(
+                "锚点不足: pulses={}, rtt_anchors={}",
+                pulses.len(),
+                anchors.len()
+            ),
+        };
+    }
+    if !(nominal_sample_rate_hz.is_finite() && nominal_sample_rate_hz > 0.0) {
+        return SyncAlignmentResult::FallbackAsof {
+            reason_code: "INVALID_SAMPLE_RATE".into(),
+            suggested_action: "检查 [logic_capture] sample_rate_hz 配置".into(),
+            detail: "采样率无效".into(),
+        };
+    }
+
+    let nominal_us_per_sample = 1_000_000.0 / nominal_sample_rate_hz;
+    let mut best: Option<(usize, f64, f64, f64, f64)> = None; // (matched, max_res, rms, offset, scale)
+
+    for start_a in 0..anchors.len() {
+        if (anchors[start_a].seq % 4 == 0) != pulses[0].is_wide {
+            continue;
+        }
+        let mut pairs: Vec<(f64, f64)> = Vec::new();
+        pairs.push((pulses[0].rise_sample as f64, anchors[start_a].mcu_us as f64));
+
+        let mut a_cursor = start_a + 1;
+        for p in &pulses[1..] {
+            let est_dt_us =
+                ((p.rise_sample - pulses[0].rise_sample) as f64) * nominal_us_per_sample;
+            let target_us = anchors[start_a].mcu_us as f64 + est_dt_us;
+            let tol_us = (est_dt_us * 0.02).max(500.0);
+
+            while a_cursor < anchors.len()
+                && (anchors[a_cursor].mcu_us as f64) < target_us - tol_us
+            {
+                a_cursor += 1;
+            }
+            if a_cursor < anchors.len() {
+                let cand = anchors[a_cursor];
+                let diff = ((cand.mcu_us as f64) - target_us).abs();
+                // Also require sequential mcu_us ordering in matched pairs
+                if diff <= tol_us && ((cand.seq % 4 == 0) == p.is_wide) {
+                    pairs.push((p.rise_sample as f64, cand.mcu_us as f64));
+                    a_cursor += 1;
+                }
+            }
+        }
+
+        if pairs.len() < 2 {
+            continue;
+        }
+        if let Some((offset_us, scale, max_res, rms)) = ols_fit(&pairs) {
+            // Reject implausible crystal skew (> 5000 ppm).
+            let rel_err = (scale - nominal_us_per_sample).abs() / nominal_us_per_sample;
+            if rel_err > 0.005 {
+                continue;
+            }
+            // Reject fits that contradict anchor sequence ordering relative to
+            // the pulse ordering (e.g. matched anchors with decreasing mcu_us).
+            let ordered = pairs.windows(2).all(|w| w[1].1 >= w[0].1);
+            if !ordered {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((b_n, b_max, ..)) => {
+                    pairs.len() > b_n || (pairs.len() == b_n && max_res < b_max)
+                }
+            };
+            if better {
+                best = Some((pairs.len(), max_res, rms, offset_us, scale));
+            }
+        }
+    }
+
+    match best {
+        Some((n, max_res, rms, offset_us, scale)) if max_res < 1.0 => {
+            SyncAlignmentResult::Synced {
+                offset_us,
+                time_scale_us_per_sample: scale,
+                matched_anchors: n,
+                max_residual_us: max_res,
+                rms_residual_us: rms,
+            }
+        }
+        Some((n, max_res, ..)) => SyncAlignmentResult::FallbackAsof {
+            reason_code: "RESIDUAL_EXCEEDED".into(),
+            suggested_action:
+                "检查 SYNC 飞线共地与固件临界区关中断逻辑，避免脉宽/边沿抖动".into(),
+            detail: format!("匹配 {} 个锚点，但最大残差 {:.2} us >= 1.0 us", n, max_res),
+        },
+        None => SyncAlignmentResult::FallbackAsof {
+            reason_code: "SYNC_PHASE_MISMATCH".into(),
+            suggested_action:
+                "确认固件输出 @SYNC seq/us 格式且每 4 拍输出 20us 宽脉冲".into(),
+            detail: "CH7 脉冲与 RTT @SYNC 序列无法建立有效相位匹配".into(),
+        },
+    }
+}
+
+fn ols_fit(pairs: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    let n = pairs.len() as f64;
+    if n < 2.0 {
+        return None;
+    }
+    let mean_x = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+    let mean_y = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for &(x, y) in pairs {
+        let dx = x - mean_x;
+        sxx += dx * dx;
+        sxy += dx * (y - mean_y);
+    }
+    if sxx <= 0.0 {
+        return None;
+    }
+    let scale = sxy / sxx;
+    let offset = mean_y - scale * mean_x;
+
+    let mut max_res = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for &(x, y) in pairs {
+        let r = (y - (offset + scale * x)).abs();
+        if r > max_res {
+            max_res = r;
+        }
+        sum_sq += r * r;
+    }
+    let rms = (sum_sq / n).sqrt();
+    Some((offset, scale, max_res, rms))
+}
+
+/// Extract CH7 pulses directly from multi-channel digital transitions.
+/// `sync_bit` is the bank bit index wired to CH7.
+pub fn extract_pulses_from_transitions(
+    transitions: &[(i64, u64)],
+    sync_bit: u8,
+    nominal_sample_rate_hz: f64,
+) -> Vec<LogicPulse> {
+    if sync_bit >= 64 || !(nominal_sample_rate_hz.is_finite() && nominal_sample_rate_hz > 0.0) {
+        return Vec::new();
+    }
+    let mut edges: Vec<(u64, bool)> = Vec::with_capacity(transitions.len());
+    let mut prev: Option<bool> = None;
+    for &(ts_ns, mask) in transitions {
+        let high = (mask >> sync_bit) & 1 == 1;
+        if prev != Some(high) {
+            let sample_idx = ((ts_ns.max(0) as f64) * nominal_sample_rate_hz / 1e9).round() as u64;
+            edges.push((sample_idx, high));
+            prev = Some(high);
+        }
+    }
+    extract_ch7_pulses(&edges, nominal_sample_rate_hz)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rtt_sync_line() {
+        let a = parse_rtt_sync_line("@SYNC seq=3 us=1234567").unwrap();
+        assert_eq!(a.seq, 3);
+        assert_eq!(a.mcu_us, 1_234_567);
+        assert!(parse_rtt_sync_line("UART log line").is_none());
+        assert!(parse_rtt_sync_line("@SYNC seq=3").is_none());
+        assert!(parse_rtt_sync_line("@SYNC seq=x us=1").is_none());
+        let split = parse_rtt_sync_line("@SYNC seq=7 us=4294967290 us_hi=1").unwrap();
+        assert_eq!(split.seq, 7);
+        assert_eq!(split.mcu_us, (1u64 << 32) | 4294967290);
+    }
+
+    #[test]
+    fn extracts_wide_and_narrow_pulses_and_filters_glitches() {
+        let fs = 24_000_000.0;
+        // samples: 20us wide = 480 samples, 5us narrow = 120, glitch 1us = 24
+        let edges = vec![
+            (100u64, true),
+            (148u64, false), // 2us pulse -> kept
+            (180, true),
+            (184, false), // 0.167us glitch -> filtered
+            (1000, true),
+            (1480, false), // 20us wide
+            (2000, true),
+            (2120, false), // 5us narrow
+        ];
+        let pulses = extract_ch7_pulses(&edges, fs);
+        assert_eq!(pulses.len(), 3, "{pulses:?}");
+        assert_eq!(pulses[0].rise_sample, 100);
+        assert!((pulses[0].width_us - 2.0).abs() < 0.01);
+        assert!(!pulses[0].is_wide);
+        assert_eq!(pulses[1].rise_sample, 1000);
+        assert!(pulses[1].is_wide);
+        assert!((pulses[1].width_us - 20.0).abs() < 0.01);
+        assert!(!pulses[2].is_wide);
+        assert!((pulses[2].width_us - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn aligns_synthetic_4beat_stream_with_ols() {
+        let fs = 1_000_000.0;
+        let nominal_us = 1_000_000.0 / fs; // 1 us/sample
+        // Firmware emits anchors every 200ms (200_000 us) with 4-beat pattern.
+        let mut anchors = Vec::new();
+        for seq in 0..8u32 {
+            anchors.push(RttSyncAnchor {
+                seq,
+                mcu_us: 1_000_000 + seq as u64 * 200_000,
+            });
+        }
+        // Logic analyzer capture starts at mcu_us = 1_000_000 - 100_000 = 900_000.
+        // offset_us = 900_000 (mcu time of sample 0). Scale slight crystal error.
+        let offset_us = 900_000.0f64;
+        let scale = nominal_us * (1.0 + 20e-6);
+        let mut pulses = Vec::new();
+        for a in &anchors {
+            let sample = ((a.mcu_us as f64 - offset_us) / scale).round() as u64;
+            pulses.push(LogicPulse {
+                rise_sample: sample,
+                width_us: if a.seq % 4 == 0 { 20.0 } else { 5.0 },
+                is_wide: a.seq % 4 == 0,
+            });
+        }
+        let res = align_ch7_with_rtt(&pulses, &anchors, fs);
+        match &res {
+            SyncAlignmentResult::Synced {
+                offset_us: off,
+                time_scale_us_per_sample: sc,
+                matched_anchors,
+                max_residual_us,
+                ..
+            } => {
+                assert!(*matched_anchors >= 2, "{res:?}");
+                assert!((*off - offset_us).abs() < 1.5, "offset {off}");
+                assert!((*sc - scale).abs() < 1e-3, "scale {sc}");
+                assert!(*max_residual_us < 1.0, "residual {max_residual_us}");
+            }
+            other => panic!("expected synced, got {other:?}"),
+        }
+        let mcu = res.sample_to_mcu_us(100_000).unwrap();
+        assert!((mcu - (offset_us + scale * 100_000.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn rejects_when_phase_pattern_does_not_match() {
+        let fs = 1_000_000.0;
+        let anchors: Vec<RttSyncAnchor> = (0..4)
+            .map(|seq| RttSyncAnchor {
+                seq,
+                mcu_us: seq as u64 * 100_000,
+            })
+            .collect();
+        // All pulses wide -> first pulse matches seq 0 (wide) but later seq 1..3
+        // are narrow so at most 1 pair -> SYNC_PHASE_MISMATCH.
+        let pulses: Vec<LogicPulse> = (0..4)
+            .map(|i| LogicPulse {
+                rise_sample: i * 100_000,
+                width_us: 20.0,
+                is_wide: i == 0,
+            })
+            .collect();
+        let mut bad = pulses.clone();
+        for p in &mut bad {
+            p.is_wide = true;
+        }
+        let _ = pulses;
+        let res = align_ch7_with_rtt(&bad, &anchors, fs);
+        match res {
+            SyncAlignmentResult::FallbackAsof { reason_code, .. } => {
+                assert_eq!(reason_code, "SYNC_PHASE_MISMATCH");
+            }
+            other => panic!("expected fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fallback_reasons_for_missing_or_insufficient_anchors() {
+        let fs = 1_000_000.0;
+        let r1 = align_ch7_with_rtt(&[], &[], fs);
+        assert!(matches!(
+            r1,
+            SyncAlignmentResult::FallbackAsof { ref reason_code, .. } if reason_code == "NO_SYNC_PULSE"
+        ));
+        let r2 = align_ch7_with_rtt(
+            &[LogicPulse { rise_sample: 1, width_us: 5.0, is_wide: false }],
+            &[],
+            fs,
+        );
+        assert!(matches!(
+            r2,
+            SyncAlignmentResult::FallbackAsof { ref reason_code, .. } if reason_code == "INSUFFICIENT_ANCHORS"
+        ));
+    }
+}

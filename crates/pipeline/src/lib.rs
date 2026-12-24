@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod ring;
 pub mod sampling;
 pub mod state;
+pub mod sync_align;
 pub mod write_queue;
 
 pub const JUSTFLOAT_TAIL: [u8; 4] = [0x00, 0x00, 0x80, 0x7f];

@@ -523,3 +523,84 @@ fn stress_200k_samples_daemon_realtime_path() {
     assert!(encoded.len() <= OBSERVE_MAX_BYTES, "{} bytes", encoded.len());
     rt.shutdown();
 }
+
+#[test]
+fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    // Firmware RTT lines with 4-beat pattern anchors.
+    let mut rtt_lines = String::new();
+    for seq in 0..8u32 {
+        rtt_lines.push_str(&format!(
+            "@SYNC seq={} us={}\n",
+            seq,
+            1_000_000u64 + seq as u64 * 200_000
+        ));
+    }
+    pty.write_master(rtt_lines.as_bytes()).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8),
+        "anchors not captured: {:?}",
+        rt.sync_anchors()
+    );
+
+    // Synthetic VCD at 1 MHz: D0=TXD toggle, D7=SYNC 20us wide / 5us narrow pulses.
+    let fs = 1_000_000.0f64;
+    let offset_us = 900_000.0f64;
+    let scale = 1.0 + 20e-6;
+    let mut vcd = String::from(
+        "$timescale 1 us $end\n$scope module top $end\n$var wire 1 ! D0 $end\n$var wire 1 \" D7 $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n",
+    );
+    for seq in 0..8u32 {
+        let mcu_us = 1_000_000f64 + seq as f64 * 200_000.0;
+        let rise = ((mcu_us - offset_us) / scale).round() as i64;
+        let width_samples = if seq % 4 == 0 { 20 } else { 5 };
+        vcd.push_str(&format!("#{}\n1\"\n#{}\n0\"\n", rise, rise + width_samples));
+    }
+    vcd.push_str("#1700000\n1!\n#1800000\n0!\n");
+    let vcd_path = dir.path().join("ch7.vcd");
+    std::fs::write(&vcd_path, vcd).unwrap();
+
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "sample_rate_hz": fs,
+                "time_offset_ns": 0,
+                "channels": "D0=TXD,D7=SYNC"
+            }),
+        )
+        .expect("import vcd with ch7 sync");
+    let sync = &res["sync"];
+    assert_eq!(sync["mode"], json!("ch7_hw"), "{res}");
+    let matched = sync["matched_anchors"].as_u64().unwrap();
+    assert!(matched >= 2, "matched {matched}");
+    let residual = sync["residual_us"].as_f64().unwrap();
+    assert!(residual < 1.0, "residual {residual}");
+    let ch_offset = sync["offset_us"].as_f64().unwrap();
+    assert!((ch_offset - offset_us).abs() < 2.0, "offset {ch_offset}");
+    let signals = res["signals"].as_array().unwrap();
+    assert!(
+        signals.iter().any(|s| s["name"] == "SYNC" && s["bit"] == 7),
+        "{signals:?}"
+    );
+
+    // Observe annotates digital edges with the hardware sync calibration.
+    let summary = rt.observe(None, 10.0);
+    let edges = summary.digital_edges.as_ref().expect("edges");
+    assert_eq!(edges[0].sync_mode.as_deref(), Some("ch7_hw"));
+    assert!(edges[0].sync_residual_us.unwrap() < 1.0);
+    rt.shutdown();
+}

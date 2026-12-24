@@ -1,6 +1,7 @@
 //! Stage 1 RAM ring (bounded recent samples, events, folded logs, annotations,
 //! gaps) plus heartbeat folding and anomaly detection helpers.
 
+use crate::sync_align::RttSyncAnchor;
 use core_model::{RawEvent, SamplePoint};
 use std::collections::{HashMap, VecDeque};
 
@@ -47,6 +48,7 @@ pub struct RamRing {
     events: VecDeque<RawEvent>,
     logs: VecDeque<LogEntry>,
     digital: VecDeque<DigitalTransitionRecord>,
+    sync_anchors: VecDeque<RttSyncAnchor>,
     annotations: Vec<Annotation>,
     gaps: Vec<GapEntry>,
 }
@@ -63,6 +65,7 @@ impl RamRing {
             events: VecDeque::new(),
             logs: VecDeque::new(),
             digital: VecDeque::new(),
+            sync_anchors: VecDeque::new(),
             annotations: Vec::new(),
             gaps: Vec::new(),
         }
@@ -262,6 +265,17 @@ impl RamRing {
 
     pub fn digital_transitions(&self) -> Vec<DigitalTransitionRecord> {
         self.digital.iter().cloned().collect()
+    }
+
+    pub fn push_sync_anchor(&mut self, anchor: RttSyncAnchor) {
+        self.sync_anchors.push_back(anchor);
+        while self.sync_anchors.len() > 200 {
+            self.sync_anchors.pop_front();
+        }
+    }
+
+    pub fn sync_anchors(&self) -> Vec<RttSyncAnchor> {
+        self.sync_anchors.iter().copied().collect()
     }
 
     pub fn add_annotation(

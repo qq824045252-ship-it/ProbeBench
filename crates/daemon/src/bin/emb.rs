@@ -397,6 +397,7 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     let mut anchor_ns = None;
     let mut time_offset_ns = None;
     let mut time_scale = None;
+    let mut sample_rate_hz = None;
     let mut i = 0;
     while i < rest.len() {
         let (key, inline) = split_flag(&rest[i]);
@@ -449,6 +450,13 @@ fn cmd_ctl(args: &[String]) -> CliResult {
                     next_value(rest, &mut i, inline)?
                         .parse::<f64>()
                         .map_err(|_| usage_error("--time-scale must be a number"))?,
+                )
+            }
+            "--sample-rate-hz" => {
+                sample_rate_hz = Some(
+                    next_value(rest, &mut i, inline)?
+                        .parse::<f64>()
+                        .map_err(|_| usage_error("--sample-rate-hz must be a number"))?,
                 )
             }
             other => return Err(usage_error(&format!("unknown ctl flag `{other}`"))),
@@ -518,6 +526,9 @@ fn cmd_ctl(args: &[String]) -> CliResult {
             }
             if let Some(s) = time_scale {
                 p["time_scale"] = json!(s);
+            }
+            if let Some(r) = sample_rate_hz {
+                p["sample_rate_hz"] = json!(r);
             }
             (
                 if sub == "import-vcd" {
@@ -667,7 +678,9 @@ fn print_help() {
          \x20 emb ctl scan | apply-config --file FILE | update-note --device-id D --note TEXT |\n\
          \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D]\n\
          \x20         import-vcd --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
+         \x20                    [--sample-rate-hz F]\n\
          \x20         import-csv --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
+         \x20                    [--sample-rate-hz F]\n\
          \x20         lock | unlock | pause --device-id D [--port-id P] | resume --device-id D [--port-id P]\n\
          \x20 emb doctor [--json] [--workspace PATH]\n\
          \x20 emb mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\

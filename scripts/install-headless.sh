@@ -9,7 +9,14 @@ LIB_DIR="$PREFIX/lib/embeddedbench"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 cd "$ROOT"
-cargo build --release -p daemon
+# `probe-rs-backend` is required for real SWD flash/reset and RTT (`rtt_swd`)
+# ports; keep it on by default. Override FEATURES="" only for a lean build.
+FEATURES="${FEATURES-probe-rs-backend}"
+if [ -n "$FEATURES" ]; then
+  cargo build --release -p daemon --features "$FEATURES"
+else
+  cargo build --release -p daemon
+fi
 
 DLL_DIR=""
 for d in "$ROOT"/target/release/build/libduckdb-sys/*/out \
@@ -41,7 +48,7 @@ Installed:
 The installed binaries carry rpath \$ORIGIN/../lib/embeddedbench, so direct use works
 without LD_LIBRARY_PATH. Add to your shell profile:
   export PATH="$BIN_DIR:\$PATH"
-For source-tree binaries, use `cargo run` (it sets the loader path automatically), or
+For source-tree binaries, use 'cargo run' (it sets the loader path automatically), or
 when running target/debug directly export:
   export LD_LIBRARY_PATH="$LIB_DIR\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 

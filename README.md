@@ -67,6 +67,7 @@ cargo run -p daemon --bin embd -- --mcp --workspace ./examples/workspace.toml
 ```bash
 # Builds release binaries, installs emb/embd to ~/.local/bin,
 # libduckdb.so to ~/.local/lib/embeddedbench and the systemd user unit:
+# (builds with --features probe-rs-backend so real SWD flash/reset/RTT work)
 ./scripts/install-headless.sh
 systemctl --user daemon-reload
 systemctl --user enable --now embd

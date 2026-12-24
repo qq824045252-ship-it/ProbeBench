@@ -35,9 +35,10 @@ pub fn send_request(socket: &Path, envelope: &RpcEnvelope) -> Result<RpcResponse
             "Start `embd` (or check `EMB_SOCKET` / `--socket`) and retry.",
         )
     })?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .ok();
+    // Long-running requests (e.g. `act --with-logic` captures or heavy SQL)
+    // must be allowed to finish even when they exceed 30 seconds. The daemon
+    // either replies or closes the connection (EOF), so block on read.
+    let _ = stream.set_read_timeout(None);
     let line = serde_json::to_string(envelope).map_err(|e| {
         BenchError::new(
             ErrorCode::ProbeBusy,

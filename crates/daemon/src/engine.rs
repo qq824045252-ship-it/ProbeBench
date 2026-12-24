@@ -2051,7 +2051,9 @@ impl WorkspaceRuntime {
             }
             let duration_ms = lc.duration_ms.unwrap_or_else(|| match action {
                 "tx" | "repl_exec" => 700,
-                "reset" => 900,
+                // A reset restarts the MCU; give the firmware time to boot and
+                // emit at least two CH7 sync anchors before closing the capture.
+                "reset" => 3000,
                 "flash" => 5000,
                 _ => 700,
             });

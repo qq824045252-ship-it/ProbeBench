@@ -70,10 +70,11 @@ impl SigrokCliBackend {
             "--config".to_string(),
             format!("samplerate={}", self.sample_rate_hz),
         ];
-        if !self.channels.trim().is_empty() {
-            args.push("--channels".to_string());
-            args.push(self.channels.clone());
-        }
+        // On this libsigrok/fx2lafw build, `--channels D1,D2` (and the
+        // `D1=NAME` alias form) mis-maps the selected inputs (a one-channel
+        // shift: the second selected channel receives the first input's
+        // signal). Capture all channels and let EmbeddedBench's parse_vcd
+        // select/alias the workspace channels via `channel_map`.
         args.push("--time".to_string());
         args.push(duration_ms.to_string());
         args.push("--output-format".to_string());
@@ -237,4 +238,27 @@ pub fn resolve_workspace_path(cwd: &Path) -> Result<PathBuf, BenchError> {
         format!("no workspace.toml found above {}", cwd.display()),
         "Pass `--workspace <path>` explicitly or run `emb ctl scan` to initialize a workspace.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigrok_capture_does_not_pass_broken_channel_filter() {
+        let cfg = LogicCaptureConfig {
+            backend: "sigrok-cli".into(),
+            driver: Some("fx2lafw".into()),
+            sample_rate_hz: Some(24_000_000),
+            channels: Some("D1=UART_TX,D2=SYNC".into()),
+            binary: None,
+            duration_ms: Some(900),
+        };
+        let backend = SigrokCliBackend::from_config(&cfg);
+        let args = backend.command_args(Path::new("/tmp/cap.vcd"), 900);
+        assert!(!args.iter().any(|a| a == "--channels"), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--config", "samplerate=24000000"]));
+        assert!(args.windows(2).any(|w| w == ["--time", "900"]));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "vcd"]));
+    }
 }

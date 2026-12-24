@@ -1111,7 +1111,7 @@ impl WorkspaceRuntime {
         if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
             return None;
         }
-        let sync_bit = import
+        let Some(sync_bit) = import
             .signals
             .iter()
             .find(|(_, n)| {
@@ -1119,7 +1119,15 @@ impl WorkspaceRuntime {
                 u.contains("SYNC") || u == "CH7" || u == "D7"
             })
             .map(|(b, _)| *b)
-            .or_else(|| import.signals.iter().find(|(b, _)| *b == 7).map(|(b, _)| *b))?;
+            .or_else(|| import.signals.iter().find(|(b, _)| *b == 7).map(|(b, _)| *b))
+        else {
+            return Some(SyncAlignmentResult::FallbackAsof {
+                reason_code: "NO_SYNC_PULSE".into(),
+                suggested_action:
+                    "在 [logic_capture] channels 中将同步通道命名为 SYNC（或用 D7/CH7）并共地".into(),
+                detail: "抓包通道中未找到 SYNC 通道，已降级为 Stage 2 ASOF JOIN".into(),
+            });
+        };
         let raw: Vec<(i64, u64)> = import
             .transitions
             .iter()
@@ -1137,7 +1145,16 @@ impl WorkspaceRuntime {
         time_offset_ns: i64,
         time_scale: f64,
         sample_rate_hz: Option<f64>,
-    ) -> Result<(storage::DigitalImportStats, pipeline::protocol::ProtocolDecode), BenchError> {
+    ) -> Result<
+        (
+            storage::DigitalImportStats,
+            pipeline::protocol::ProtocolDecode,
+            i64,
+            i64,
+            f64,
+        ),
+        BenchError,
+    > {
         let mut anchor_ns = anchor_ns;
         let mut time_offset_ns = time_offset_ns;
         let mut time_scale = time_scale;
@@ -1221,7 +1238,7 @@ impl WorkspaceRuntime {
                 &flags,
             );
         }
-        Ok((stats, decode))
+        Ok((stats, decode, anchor_ns, time_offset_ns, time_scale))
     }
 
     pub fn live_context(&self) -> Value {
@@ -2033,10 +2050,10 @@ impl WorkspaceRuntime {
                 ));
             }
             let duration_ms = lc.duration_ms.unwrap_or_else(|| match action {
-                "tx" | "repl_exec" => 300,
-                "reset" => 500,
+                "tx" | "repl_exec" => 700,
+                "reset" => 900,
                 "flash" => 5000,
-                _ => 500,
+                _ => 700,
             });
             let tmp_dir = self.store.dir().join("logic_tmp");
             std::fs::create_dir_all(&tmp_dir).map_err(|e| {
@@ -2240,7 +2257,7 @@ impl WorkspaceRuntime {
                                 1.0,
                                 Some(lc.sample_rate_hz.unwrap_or(24_000_000) as f64),
                             ) {
-                                Ok((stats, decode)) => json!({
+                                Ok((stats, decode, eff_anchor_ns, eff_offset_ns, eff_scale)) => json!({
                                     "backend": backend_name,
                                     "segment_seq": stats.segment_seq,
                                     "transitions": stats.transitions,
@@ -2252,7 +2269,7 @@ impl WorkspaceRuntime {
                                     "sync": self.sync_status.lock().unwrap().get(&dev.id).cloned(),
                                     "frames": decode.frames.iter().take(20).map(|f| json!({
                                         "protocol": f.protocol,
-                                        "ts_ns": align_ts(f.ts_ns, 0, capture_start_ns, 1.0),
+                                        "ts_ns": align_ts(f.ts_ns, eff_anchor_ns, eff_offset_ns, eff_scale),
                                         "summary": f.summary,
                                     })).collect::<Vec<_>>(),
                                 }),
@@ -2533,15 +2550,26 @@ impl WorkspaceRuntime {
                     .as_ref()
                     .and_then(|lc| lc.sample_rate_hz.map(|r| r as f64))
             });
-        let (stats, decode) = self.ingest_digital_import_with_sync(
-            &import,
-            anchor_ns,
-            time_offset_ns,
-            time_scale,
-            sample_rate_hz,
-        )?;
-        let aligned_start = align_ts(import.start_ts_ns, anchor_ns, time_offset_ns, time_scale);
-        let aligned_end = align_ts(import.end_ts_ns, anchor_ns, time_offset_ns, time_scale);
+        let (stats, decode, eff_anchor_ns, eff_time_offset_ns, eff_time_scale) = self
+            .ingest_digital_import_with_sync(
+                &import,
+                anchor_ns,
+                time_offset_ns,
+                time_scale,
+                sample_rate_hz,
+            )?;
+        let aligned_start = align_ts(
+            import.start_ts_ns,
+            eff_anchor_ns,
+            eff_time_offset_ns,
+            eff_time_scale,
+        );
+        let aligned_end = align_ts(
+            import.end_ts_ns,
+            eff_anchor_ns,
+            eff_time_offset_ns,
+            eff_time_scale,
+        );
         let sync = self.sync_status.lock().unwrap().get(&dev_id).cloned();
         Ok(json!({
             "imported": true,

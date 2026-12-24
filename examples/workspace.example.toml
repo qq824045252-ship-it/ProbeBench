@@ -57,5 +57,5 @@ parser = "vofa_firewater"
 [logic_capture]
 backend = "sigrok-cli"
 driver = "fx2lafw"
-sample_rate_hz = 16000000
+sample_rate_hz = 24000000
 channels = "D0=CS,D1=SCLK,D2=MOSI,D3=MISO,D4=DRDY,D7=SYNC"

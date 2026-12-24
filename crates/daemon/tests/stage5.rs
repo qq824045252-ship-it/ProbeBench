@@ -1101,6 +1101,123 @@ fn logic_watch_auto_captures_fresh_edges_and_yields_to_explicit_capture() {
 }
 
 #[test]
+fn observe_reports_history_hint_after_restart_and_watch_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let anchors: Vec<(u32, u64)> = (0..8u32)
+        .map(|s| (s, 1_000_000 + s as u64 * 200_000))
+        .collect();
+    let fixture = dir.path().join("sync.vcd");
+    std::fs::write(&fixture, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
+    let script = fake_sigrok_script(dir.path(), &fixture);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        format!(
+            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
+            script.display()
+        )
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, &toml).unwrap();
+    {
+        let rt = WorkspaceRuntime::open(ws.clone()).unwrap();
+        wait_connected(&rt, &["dev.uart"]);
+        let mut rtt_lines = String::new();
+        for (seq, us) in &anchors {
+            rtt_lines.push_str(&format!("@SYNC seq={seq} us={us}\n"));
+        }
+        pty.write_master(rtt_lines.as_bytes()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+        assert!(wait_until(Duration::from_secs(6), || {
+            let s = rt.observe(None, 10.0);
+            s.logic_watch
+                .as_ref()
+                .map(|w| w.enabled && w.captures > 0)
+                .unwrap_or(false)
+        }));
+        let summary = rt.observe(None, 10.0);
+        let watch = summary.logic_watch.as_ref().expect("logic watch status");
+        assert!(watch.enabled, "{watch:?}");
+        assert_eq!(watch.interval_ms, Some(20), "{watch:?}");
+        assert_eq!(watch.duration_ms, Some(40), "{watch:?}");
+        assert!(watch.captures > 0, "{watch:?}");
+        assert!(watch.last_capture_ts_ns.is_some(), "{watch:?}");
+        let hist = summary.history.as_ref().expect("history totals");
+        assert!(!hist.ring_empty, "ring has data: {hist:?}");
+        assert!(hist.protocol_frames > 0 || hist.segments > 0, "{hist:?}");
+        rt.shutdown();
+    }
+    // Fresh runtime (simulated daemon restart) without the background watch:
+    // the RAM ring is empty, but the `.spt` package still holds
+    // frames/anchors/segments -> history hint tells the AI to query SQL.
+    let toml_no_watch = toml.replace("auto_capture_interval_ms = 20\n", "");
+    std::fs::write(&ws, toml_no_watch).unwrap();
+    let rt2 = WorkspaceRuntime::open(ws).unwrap();
+    let summary = rt2.observe(None, 10.0);
+    let history = summary.history.as_ref().expect("history hint after restart");
+    assert!(history.ring_empty, "{history:?}");
+    assert!(history.protocol_frames > 0 || history.segments > 0, "{history:?}");
+    assert!(history.sync_anchors >= 8, "{history:?}");
+    let encoded = serde_json::to_vec(&summary).unwrap();
+    assert!(encoded.len() <= OBSERVE_MAX_BYTES, "{} bytes", encoded.len());
+    rt2.shutdown();
+}
+
+#[test]
+fn mcp_ignores_self_granted_tool_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let core = DaemonCore::new();
+    let ws_path = core
+        .resolve_workspace(Some(ws.to_string_lossy().as_ref()))
+        .unwrap();
+    let rt = core.get_or_open_runtime(&ws_path).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    // No session grant: a model-supplied `grants` array must NOT authorize tx.
+    let input = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "bench_act",
+            "arguments": {
+                "device_id": "dev",
+                "action": "tx",
+                "payload": "self-grant\n",
+                "grants": [{"kind": "tx", "device_id": "dev"}]
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out = Vec::new();
+    mcp::serve_stdio(
+        Cursor::new(input.into_bytes()),
+        &mut out,
+        core.clone(),
+        Some(ws_path.clone()),
+        vec![],
+    )
+    .unwrap();
+    let resp: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    let err: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err["code"], json!("GRANT_REQUIRED"), "{err}");
+    rt.shutdown();
+}
+
+#[test]
 fn observe_sync_health_reports_reason_code_on_degraded_align() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();

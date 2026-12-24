@@ -1,22 +1,39 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "bench_act",
-  "description": "LiveWrite hardware mutation primitive with tiered session grants and before/after summary.",
+  "description": "LiveWrite hardware mutation primitive with tiered session grants and before/after summary. Requires an operator-supplied session grant when starting emb mcp / embd: --grant-tx=<device_id> or --grant-flash=<device_id>. Grants passed in tool arguments are ignored.",
   "type": "object",
   "x-permission": "LiveWrite",
   "required": ["device_id", "action"],
   "properties": {
-    "device_id": { "type": "string" },
-    "port_id": { "type": "string" },
+    "device_id": { "type": "string", "description": "Target device id from workspace.toml." },
+    "port_id": {
+      "type": "string",
+      "description": "Target port id (required for tx/repl_exec when the device has multiple ports)."
+    },
     "action": {
       "type": "string",
+      "description": "tx writes payload to the port; repl_exec appends newline and sends to MicroLink REPL; flash writes elf_path; reset resets the MCU; release_probe/reattach release or re-attach the probe.",
       "enum": ["tx", "repl_exec", "flash", "reset", "release_probe", "reattach"]
     },
-    "payload": { "type": "string" },
-    "elf_path": { "type": "string" },
-    "ref_annotation_id": { "type": "string" },
-    "with_logic": { "type": "boolean", "default": false, "description": "Stage 5: trigger LogicCaptureBackend in parallel." },
-    "workspace": { "type": "string" }
+    "payload": {
+      "type": "string",
+      "description": "tx/repl_exec: payload string to send (repl_exec appends \\n)."
+    },
+    "elf_path": {
+      "type": "string",
+      "description": "flash: ELF path (falls back to device.elf_path in workspace.toml)."
+    },
+    "ref_annotation_id": {
+      "type": "string",
+      "description": "Optional annotation id to mark processed by this action."
+    },
+    "with_logic": {
+      "type": "boolean",
+      "default": false,
+      "description": "Stage 5: run a live logic capture in parallel with the action and attach aligned/decode summary; auto-extends the window once when PA2 @SYNC anchors are insufficient."
+    },
+    "workspace": { "type": "string", "description": "Optional explicit workspace.toml path." }
   },
   "additionalProperties": false
 }

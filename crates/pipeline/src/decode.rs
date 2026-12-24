@@ -546,9 +546,12 @@ impl StreamDecoder {
                         }
                         ParserKind::Csv => {
                             if let Some(vals) = parse_csv(&trimmed) {
+                                // Numeric CSV frames are samples, not human logs:
+                                // keep `observe` logs focused on real messages.
                                 chunk.frames.push(vals);
+                            } else {
+                                chunk.lines.push(trimmed);
                             }
-                            chunk.lines.push(trimmed);
                         }
                         ParserKind::Json => {
                             let (named, frame) = parse_flat_json(&trimmed);
@@ -720,6 +723,15 @@ mod tests {
         assert_eq!(frame, Some(vec![1.5, 2.0]));
         let (_, frame) = parse_flat_json("[1,2,3]");
         assert_eq!(frame, Some(vec![1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn csv_numeric_frames_are_samples_not_logs() {
+        let mut dec = StreamDecoder::new(ParserKind::Csv, 3, 0);
+        let chunk = dec.feed(b"100,-200,300\r\nnot,a,frame\r\n", 0);
+        assert_eq!(chunk.frames, vec![vec![100.0, -200.0, 300.0]]);
+        // Numeric CSV rows become samples; only non-numeric text stays a log.
+        assert_eq!(chunk.lines, vec!["not,a,frame".to_string()]);
     }
 
     #[test]

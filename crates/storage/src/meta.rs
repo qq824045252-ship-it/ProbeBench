@@ -110,6 +110,17 @@ pub struct SessionRow {
     pub workspace_path: String,
 }
 
+/// Compact storage counters surfaced by `bench_observe` after a daemon restart
+/// (the RAM ring is empty, but history is still queryable via `bench_sql`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryStats {
+    pub protocol_frames: u64,
+    pub sync_anchors: u64,
+    pub action_log: u64,
+    pub segments: u64,
+    pub last_ts_ns: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct MetaDb {
     conn: Arc<Mutex<Connection>>,
@@ -133,6 +144,47 @@ impl MetaDb {
             .map_err(|e| sql_err("schema init", e))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Cheap change-detection fingerprint of everything injected into the
+    /// in-memory DuckDB snapshot. `total_changes()` catches every in-place
+    /// UPDATE (e.g. min/max pyramid growth, device alias/note edits) that a
+    /// row-count fingerprint would miss; `PRAGMA data_version` catches writes
+    /// from any other connection to `meta.sqlite`.
+    pub fn fingerprint(&self) -> Result<String, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        let changes: i64 = conn
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .map_err(|e| sql_err("fingerprint", e))?;
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| sql_err("fingerprint", e))?;
+        Ok(format!("changes={changes}|data_version={data_version}"))
+    }
+
+    /// Counters for the `observe` history hint (no Parquet scan).
+    pub fn history_stats(&self) -> Result<HistoryStats, BenchError> {
+        let conn = self.conn.lock().unwrap();
+        let count = |sql: &str| -> Result<u64, BenchError> {
+            let n: i64 = conn
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(|e| sql_err("history_stats", e))?;
+            Ok(n.max(0) as u64)
+        };
+        let last_ts_ns: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(ts) FROM (SELECT MAX(ts_ns) AS ts FROM protocol_frames UNION ALL SELECT MAX(ts_ns) FROM action_log UNION ALL SELECT MAX(end_ts_ns) FROM segment_index)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| sql_err("history_stats", e))?;
+        Ok(HistoryStats {
+            protocol_frames: count("SELECT COUNT(*) FROM protocol_frames")?,
+            sync_anchors: count("SELECT COUNT(*) FROM sync_anchors")?,
+            action_log: count("SELECT COUNT(*) FROM action_log")?,
+            segments: count("SELECT COUNT(*) FROM segment_index")?,
+            last_ts_ns,
         })
     }
 

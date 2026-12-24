@@ -1,18 +1,58 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "bench_control",
-  "description": "LocalMeta hardware discovery and session metadata management (never writes to MCU).",
+  "description": "LocalMeta hardware discovery and session metadata management (never writes MCU state). Actions: scan, apply_config, import_vcd, import_csv, capture_logic (read-only live logic window; no grant), update_note, add_annotation, lock, unlock, pause, resume.",
   "type": "object",
   "x-permission": "LocalMeta",
   "required": ["action"],
   "properties": {
     "action": {
       "type": "string",
+      "description": "Control action to perform.",
       "enum": ["scan", "apply_config", "import_vcd", "import_csv", "capture_logic", "update_note", "add_annotation", "lock", "unlock", "pause", "resume"]
     },
-    "device_id": { "type": "string" },
-    "params": { "type": "object" },
-    "workspace": { "type": "string" }
+    "device_id": {
+      "type": "string",
+      "description": "Device id. Required for update_note/pause/resume and for capture_logic when the workspace has multiple devices."
+    },
+    "params": {
+      "type": "object",
+      "description": "Action-specific parameters: capture_logic {duration_ms?, sample_rate_hz?}; import_vcd/import_csv {path, bank_id?, anchor_ns?, time_offset_ns?, time_scale?, sample_rate_hz?, channels?}; apply_config {config_toml?|path?}; update_note {note}; add_annotation {label, start_ts_ns, end_ts_ns}; pause/resume {port_id?}; scan/lock/unlock {}.",
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "capture_logic: capture window length in ms (auto-extends once if SYNC anchors are insufficient)."
+        },
+        "sample_rate_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "capture_logic/import_vcd/import_csv: logic sample rate in Hz (defaults to [logic_capture] sample_rate_hz)."
+        },
+        "path": {
+          "type": "string",
+          "description": "import_vcd/import_csv/apply_config: file path, absolute or relative to workspace.toml."
+        },
+        "bank_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "anchor_ns": { "type": "integer" },
+        "time_offset_ns": { "type": "integer" },
+        "time_scale": { "type": "number", "exclusiveMinimum": 0 },
+        "channels": {
+          "type": "string",
+          "description": "Optional channel map such as D0=CS,D1=SCLK,D2=MOSI,D3=SYNC."
+        },
+        "config_toml": {
+          "type": "string",
+          "description": "apply_config: complete workspace.toml content."
+        },
+        "note": { "type": "string", "description": "update_note: new device note." },
+        "label": { "type": "string", "description": "add_annotation: annotation label." },
+        "start_ts_ns": { "type": "integer", "description": "add_annotation: window start in ns." },
+        "end_ts_ns": { "type": "integer", "description": "add_annotation: window end in ns." },
+        "port_id": { "type": "string", "description": "pause/resume: optional port id (all device ports when omitted)." }
+      }
+    },
+    "workspace": { "type": "string", "description": "Optional explicit workspace.toml path." }
   },
   "additionalProperties": false
 }

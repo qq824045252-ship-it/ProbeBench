@@ -239,6 +239,36 @@ pub struct SyncSummary {
     pub reason_code: Option<String>,
 }
 
+/// Compact storage counters for `bench_observe`. After a daemon restart the
+/// RAM ring is empty, but persisted history is still queryable via `bench_sql`;
+/// this hint tells the AI where to look instead of assuming the session is new.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryHint {
+    pub protocol_frames: u64,
+    pub sync_anchors: u64,
+    pub action_log: u64,
+    pub segments: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_ts_ns: Option<i64>,
+    /// True when the RAM ring has no recent logs/edges for this window but the
+    /// `.spt` package already holds persisted history.
+    pub ring_empty: bool,
+}
+
+/// Background rolling logic capture status (`[logic_capture]
+/// auto_capture_interval_ms`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogicWatchSummary {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub captures: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_capture_ts_ns: Option<i64>,
+}
+
 /// Frozen `bench_observe` top-level response contract (< 1.5 KB target).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveSummary {
@@ -251,6 +281,10 @@ pub struct ObserveSummary {
     pub digital_edges: Option<Vec<DigitalEdgeSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<Vec<SyncSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logic_watch: Option<LogicWatchSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryHint>,
     pub truncated: bool,
 }
 
@@ -300,6 +334,13 @@ impl ObserveSummary {
                 }
                 None => break,
             }
+        }
+        // Watch/history hints are orientation metadata: drop them next.
+        if size(self) > max_bytes && self.logic_watch.is_some() {
+            self.logic_watch = None;
+        }
+        if size(self) > max_bytes && self.history.is_some() {
+            self.history = None;
         }
 
         // Pass 1: drop folded logs from the tail across devices in round-robin.
@@ -386,6 +427,8 @@ mod tests {
             ),
             digital_edges: None,
             sync: None,
+            logic_watch: None,
+            history: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);
@@ -421,6 +464,8 @@ mod tests {
             spectral_hints: None,
             digital_edges: None,
             sync: None,
+            logic_watch: None,
+            history: None,
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);

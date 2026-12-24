@@ -77,6 +77,13 @@ impl SamplingTracker {
     }
 
     pub fn record_frame(&mut self, ts_ns: i64) {
+        // Several frames decoded from one host read share the same arrival
+        // timestamp (e.g. a buffered UART burst at startup). Recording them as
+        // separate arrivals would inject zero-length intervals and poison the
+        // jitter estimate, so collapse identical timestamps.
+        if self.arrival_ns.back() == Some(&ts_ns) {
+            return;
+        }
         self.arrival_ns.push_back(ts_ns);
         while self.arrival_ns.len() > self.max_arrivals {
             self.arrival_ns.pop_front();
@@ -128,7 +135,11 @@ impl SamplingTracker {
             .iter()
             .zip(self.arrival_ns.iter().skip(1))
             .map(|(a, b)| (*b - *a) as f64)
+            .filter(|dt| *dt > 0.0)
             .collect();
+        if intervals.is_empty() {
+            return (effective_hz, 0.0);
+        }
         intervals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median = intervals[intervals.len() / 2];
         let mut devs: Vec<f64> = intervals
@@ -229,6 +240,27 @@ mod tests {
         assert!((q.effective_hz - 1000.0).abs() < 0.01, "effective_hz={}", q.effective_hz);
         assert!(q.jitter_p95_us < 0.001);
         assert!(q.warnings.is_empty(), "{:?}", q.warnings);
+    }
+
+    #[test]
+    fn duplicate_arrival_timestamps_do_not_poison_jitter() {
+        let mut t = SamplingTracker::new(Some(25.0), false);
+        // A buffered burst at startup: 20 frames decoded from one read share
+        // the same host timestamp, then the stream settles at 40 ms.
+        for _ in 0..20 {
+            t.record_frame(1_000_000);
+        }
+        for i in 1..=50 {
+            t.record_frame(1_000_000 + i * 40_000_000);
+        }
+        let q = t.quality();
+        assert!((q.effective_hz - 25.0).abs() < 0.5, "effective_hz={}", q.effective_hz);
+        assert!(q.jitter_p95_us < 100.0, "jitter={}", q.jitter_p95_us);
+        assert!(
+            !q.warnings.iter().any(|w| w.reason_code == "HIGH_JITTER"),
+            "{:?}",
+            q.warnings
+        );
     }
 
     #[test]

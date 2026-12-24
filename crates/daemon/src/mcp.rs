@@ -155,6 +155,10 @@ fn call_tool(
                     "Pass device_id, action and optional fields per schema.",
                 )
             })?;
+            // Grants are session-level capabilities supplied by the operator
+            // when starting `emb mcp --grant-tx/--grant-flash`; never accept
+            // self-granted permissions from model-provided tool arguments.
+            p.grants.clear();
             for g in session_grants {
                 if !p.grants.iter().any(|existing| existing == g) {
                     p.grants.push(g.clone());

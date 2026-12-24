@@ -8,6 +8,7 @@ use duckdb::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub const SQL_DEFAULT_LIMIT: usize = 200;
@@ -33,13 +34,6 @@ fn sql_err(context: &str, e: impl std::fmt::Display) -> BenchError {
 
 fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
-}
-
-fn q_opt(s: Option<&str>) -> String {
-    match s {
-        Some(v) => q(v),
-        None => "NULL".to_string(),
-    }
 }
 
 /// Remove quoted literals and comments so keyword scanning cannot be fooled
@@ -169,189 +163,252 @@ fn value_ref_to_json(v: ValueRef<'_>) -> Value {
     }
 }
 
-fn push_insert_rows(batch: &mut String, table: &str, rows: &[String]) {
-    const CHUNK: usize = 400;
-    for chunk in rows.chunks(CHUNK) {
-        batch.push_str("INSERT INTO ");
-        batch.push_str(table);
-        batch.push_str(" VALUES ");
-        batch.push_str(&chunk.join(", "));
-        batch.push_str(";\n");
-    }
-}
+const METADATA_SCHEMA_SQL: &str = "\
+CREATE TABLE sessions(session_id VARCHAR, started_at_ns BIGINT, recording_mode VARCHAR, workspace_path VARCHAR);\n\
+CREATE TABLE devices(device_id VARCHAR, alias VARCHAR, role VARCHAR, note VARCHAR, anchor_ns BIGINT, time_offset_ns BIGINT, time_scale DOUBLE);\n\
+CREATE TABLE mem_device_align(device_id VARCHAR, alias VARCHAR, role VARCHAR, note VARCHAR, anchor_ns BIGINT, time_offset_ns BIGINT, time_scale DOUBLE);\n\
+CREATE TABLE channels(endpoint_id VARCHAR, channel_id VARCHAR, unit VARCHAR);\n\
+CREATE TABLE digital_signal_map(device_id VARCHAR, bank_id INTEGER, bit_index INTEGER, signal_name VARCHAR);\n\
+CREATE TABLE mem_digital_signal_map(device_id VARCHAR, bank_id INTEGER, bit_index INTEGER, signal_name VARCHAR);\n\
+CREATE TABLE annotations(annotation_id VARCHAR, device_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, label VARCHAR, processed BOOLEAN);\n\
+CREATE TABLE gaps(id BIGINT, endpoint_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, reason VARCHAR);\n\
+CREATE TABLE action_log(act_id VARCHAR, ts_ns BIGINT, device_id VARCHAR, action VARCHAR, params_json VARCHAR, ref_annotation_id VARCHAR, before_summary VARCHAR, after_summary VARCHAR, state_rev BIGINT);\n\
+CREATE TABLE segment_index(segment_seq BIGINT, kind VARCHAR, file_path VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, byte_size BIGINT);\n\
+CREATE TABLE minmax_pyramid(endpoint_id VARCHAR, channel_id VARCHAR, bucket_ns BIGINT, min_val DOUBLE, max_val DOUBLE);\n\
+CREATE TABLE protocol_frames(id BIGINT, device_id VARCHAR, protocol VARCHAR, ts_ns BIGINT, summary VARCHAR, bytes_hex VARCHAR, flags_json VARCHAR);\n\
+CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT);\n";
 
-fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchError> {
-    let mut batch = String::new();
-    batch.push_str(
-        "CREATE TABLE sessions(session_id VARCHAR, started_at_ns BIGINT, recording_mode VARCHAR, workspace_path VARCHAR);\n\
-         CREATE TABLE devices(device_id VARCHAR, alias VARCHAR, role VARCHAR, note VARCHAR, anchor_ns BIGINT, time_offset_ns BIGINT, time_scale DOUBLE);\n\
-         CREATE TABLE mem_device_align(device_id VARCHAR, alias VARCHAR, role VARCHAR, note VARCHAR, anchor_ns BIGINT, time_offset_ns BIGINT, time_scale DOUBLE);\n\
-         CREATE TABLE channels(endpoint_id VARCHAR, channel_id VARCHAR, unit VARCHAR);\n\
-         CREATE TABLE digital_signal_map(device_id VARCHAR, bank_id INTEGER, bit_index INTEGER, signal_name VARCHAR);\n\
-         CREATE TABLE mem_digital_signal_map(device_id VARCHAR, bank_id INTEGER, bit_index INTEGER, signal_name VARCHAR);\n\
-         CREATE TABLE annotations(annotation_id VARCHAR, device_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, label VARCHAR, processed BOOLEAN);\n\
-         CREATE TABLE gaps(id BIGINT, endpoint_id VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, reason VARCHAR);\n\
-         CREATE TABLE action_log(act_id VARCHAR, ts_ns BIGINT, device_id VARCHAR, action VARCHAR, params_json VARCHAR, ref_annotation_id VARCHAR, before_summary VARCHAR, after_summary VARCHAR, state_rev BIGINT);\n\
-         CREATE TABLE segment_index(segment_seq BIGINT, kind VARCHAR, file_path VARCHAR, start_ts_ns BIGINT, end_ts_ns BIGINT, byte_size BIGINT);\n\
-         CREATE TABLE minmax_pyramid(endpoint_id VARCHAR, channel_id VARCHAR, bucket_ns BIGINT, min_val DOUBLE, max_val DOUBLE);\n         CREATE TABLE protocol_frames(id BIGINT, device_id VARCHAR, protocol VARCHAR, ts_ns BIGINT, summary VARCHAR, bytes_hex VARCHAR, flags_json VARCHAR);\n\
-         CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT);\n",
-    );
-
-    let mut rows: Vec<String> = Vec::new();
-    for s in meta.list_sessions()? {
-        rows.push(format!(
-            "({}, {}, {}, {})",
-            q(&s.session_id),
-            s.started_at_ns,
-            q(&s.recording_mode),
-            q(&s.workspace_path)
-        ));
-    }
-    push_insert_rows(&mut batch, "sessions", &rows);
-
-    rows.clear();
-    let mut align_rows: Vec<String> = Vec::new();
-    for d in meta.list_devices()? {
-        let row = format!(
-            "({}, {}, {}, {}, {}, {}, {})",
-            q(&d.device_id),
-            q(&d.alias),
-            q_opt(d.role.as_deref()),
-            q_opt(d.note.as_deref()),
-            d.anchor_ns,
-            d.time_offset_ns,
-            d.time_scale
-        );
-        rows.push(row.clone());
-        align_rows.push(row);
-    }
-    push_insert_rows(&mut batch, "devices", &rows);
-    push_insert_rows(&mut batch, "mem_device_align", &align_rows);
-
-    rows.clear();
-    for c in meta.list_channels()? {
-        rows.push(format!(
-            "({}, {}, {})",
-            q(&c.endpoint_id),
-            q(&c.channel_id),
-            q_opt(c.unit.as_deref())
-        ));
-    }
-    push_insert_rows(&mut batch, "channels", &rows);
-
-    rows.clear();
-    for m in meta.list_digital_signal_map()? {
-        rows.push(format!(
-            "({}, {}, {}, {})",
-            q(&m.device_id),
-            m.bank_id,
-            m.bit_index,
-            q(&m.signal_name)
-        ));
-    }
-    push_insert_rows(&mut batch, "digital_signal_map", &rows);
-    push_insert_rows(&mut batch, "mem_digital_signal_map", &rows);
-
-    rows.clear();
-    for a in meta.list_annotations()? {
-        rows.push(format!(
-            "({}, {}, {}, {}, {}, {})",
-            q(&a.annotation_id),
-            q_opt(a.device_id.as_deref()),
-            a.start_ts_ns,
-            a.end_ts_ns,
-            q(&a.label),
-            if a.processed { "TRUE" } else { "FALSE" }
-        ));
-    }
-    push_insert_rows(&mut batch, "annotations", &rows);
-
-    rows.clear();
-    for (idx, g) in meta.list_gaps()?.into_iter().enumerate() {
-        rows.push(format!(
-            "({}, {}, {}, {}, {})",
-            idx + 1,
-            q(&g.endpoint_id),
-            g.start_ts_ns,
-            g.end_ts_ns,
-            q(&g.reason)
-        ));
-    }
-    push_insert_rows(&mut batch, "gaps", &rows);
-
-    rows.clear();
-    for a in meta.list_action_log()? {
-        rows.push(format!(
-            "({}, {}, {}, {}, {}, {}, {}, {}, {})",
-            q(&a.act_id),
-            a.ts_ns,
-            q(&a.device_id),
-            q(&a.action),
-            q(&a.params_json),
-            q_opt(a.ref_annotation_id.as_deref()),
-            q_opt(a.before_summary.as_deref()),
-            q_opt(a.after_summary.as_deref()),
-            a.state_rev
-        ));
-    }
-    push_insert_rows(&mut batch, "action_log", &rows);
-
-    rows.clear();
-    for s in meta.list_segments()? {
-        rows.push(format!(
-            "({}, {}, {}, {}, {}, {})",
-            s.segment_seq,
-            q(&s.kind),
-            q(&s.file_path),
-            s.start_ts_ns,
-            s.end_ts_ns,
-            s.byte_size
-        ));
-    }
-    push_insert_rows(&mut batch, "segment_index", &rows);
-
-    rows.clear();
-    for m in meta.list_minmax()? {
-        rows.push(format!(
-            "({}, {}, {}, {}, {})",
-            q(&m.endpoint_id),
-            q(&m.channel_id),
-            m.bucket_ns,
-            m.min_val,
-            m.max_val
-        ));
-    }
-    push_insert_rows(&mut batch, "minmax_pyramid", &rows);
-
-    rows.clear();
-    for dev in meta.list_devices()? {
-        for (seq, mcu_us) in meta.list_sync_anchors(&dev.device_id)? {
-            rows.push(format!(
-                "({}, {}, {})",
-                q(&dev.device_id),
-                seq,
-                mcu_us
-            ));
+fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), BenchError> {
+    // Read the SQLite snapshot once, then bulk-load DuckDB with the appender.
+    // Building/parsing a giant INSERT batch was the dominant bench_sql cost
+    // once sessions accumulated thousands of frames/anchors.
+    let sessions = meta.list_sessions()?;
+    let devices = meta.list_devices()?;
+    let channels = meta.list_channels()?;
+    let signals = meta.list_digital_signal_map()?;
+    let annotations = meta.list_annotations()?;
+    let gaps = meta.list_gaps()?;
+    let actions = meta.list_action_log()?;
+    let segments = meta.list_segments()?;
+    let minmax = meta.list_minmax()?;
+    let mut anchors: Vec<(String, i64, i64)> = Vec::new();
+    for d in &devices {
+        for (seq, mcu_us) in meta.list_sync_anchors(&d.device_id)? {
+            anchors.push((d.device_id.clone(), seq as i64, mcu_us as i64));
         }
     }
-    push_insert_rows(&mut batch, "sync_anchors", &rows);
+    let frames = meta.list_protocol_frames(None)?;
 
-    rows.clear();
-    for f in meta.list_protocol_frames(None)? {
-        rows.push(format!(
-            "({}, {}, {}, {}, {}, {}, {})",
-            f.id,
-            q(&f.device_id),
-            q(&f.protocol),
-            f.ts_ns,
-            q(&f.summary),
-            q(&f.bytes_hex),
-            q(&f.flags_json)
-        ));
+    conn.execute_batch(METADATA_SCHEMA_SQL)
+        .map_err(|e| sql_err("metadata injection", e))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| sql_err("metadata injection", e))?;
+
+    macro_rules! app {
+        ($table:expr) => {
+            tx.appender($table)
+                .map_err(|e| sql_err("metadata injection", e))?
+        };
     }
-    push_insert_rows(&mut batch, "protocol_frames", &rows);
 
-    conn.execute_batch(&batch)
+    {
+        let mut app = app!("sessions");
+        for s in &sessions {
+            app.append_row((
+                s.session_id.as_str(),
+                s.started_at_ns,
+                s.recording_mode.as_str(),
+                s.workspace_path.as_str(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("devices");
+        for d in &devices {
+            app.append_row((
+                d.device_id.as_str(),
+                d.alias.as_str(),
+                d.role.as_deref(),
+                d.note.as_deref(),
+                d.anchor_ns,
+                d.time_offset_ns,
+                d.time_scale,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("mem_device_align");
+        for d in &devices {
+            app.append_row((
+                d.device_id.as_str(),
+                d.alias.as_str(),
+                d.role.as_deref(),
+                d.note.as_deref(),
+                d.anchor_ns,
+                d.time_offset_ns,
+                d.time_scale,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("channels");
+        for c in &channels {
+            app.append_row((
+                c.endpoint_id.as_str(),
+                c.channel_id.as_str(),
+                c.unit.as_deref(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("digital_signal_map");
+        for m in &signals {
+            app.append_row((
+                m.device_id.as_str(),
+                m.bank_id,
+                m.bit_index,
+                m.signal_name.as_str(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("mem_digital_signal_map");
+        for m in &signals {
+            app.append_row((
+                m.device_id.as_str(),
+                m.bank_id,
+                m.bit_index,
+                m.signal_name.as_str(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("annotations");
+        for a in &annotations {
+            app.append_row((
+                a.annotation_id.as_str(),
+                a.device_id.as_deref(),
+                a.start_ts_ns,
+                a.end_ts_ns,
+                a.label.as_str(),
+                a.processed,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("gaps");
+        for (idx, g) in gaps.iter().enumerate() {
+            app.append_row((
+                (idx + 1) as i64,
+                g.endpoint_id.as_str(),
+                g.start_ts_ns,
+                g.end_ts_ns,
+                g.reason.as_str(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("action_log");
+        for a in &actions {
+            app.append_row((
+                a.act_id.as_str(),
+                a.ts_ns,
+                a.device_id.as_str(),
+                a.action.as_str(),
+                a.params_json.as_str(),
+                a.ref_annotation_id.as_deref(),
+                a.before_summary.as_deref(),
+                a.after_summary.as_deref(),
+                a.state_rev,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("segment_index");
+        for s in &segments {
+            app.append_row((
+                s.segment_seq as i64,
+                s.kind.as_str(),
+                s.file_path.as_str(),
+                s.start_ts_ns,
+                s.end_ts_ns,
+                s.byte_size as i64,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("minmax_pyramid");
+        for m in &minmax {
+            app.append_row((
+                m.endpoint_id.as_str(),
+                m.channel_id.as_str(),
+                m.bucket_ns,
+                m.min_val,
+                m.max_val,
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("sync_anchors");
+        for (device_id, seq, mcu_us) in &anchors {
+            app.append_row((device_id.as_str(), *seq, *mcu_us))
+                .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    {
+        let mut app = app!("protocol_frames");
+        for f in &frames {
+            app.append_row((
+                f.id,
+                f.device_id.as_str(),
+                f.protocol.as_str(),
+                f.ts_ns,
+                f.summary.as_str(),
+                f.bytes_hex.as_str(),
+                f.flags_json.as_str(),
+            ))
+            .map_err(|e| sql_err("metadata injection", e))?;
+        }
+        app.flush()
+            .map_err(|e| sql_err("metadata injection", e))?;
+    }
+    tx.commit()
         .map_err(|e| sql_err("metadata injection", e))
 }
 
@@ -428,6 +485,19 @@ fn create_parquet_views(
                 p.mask\n\
          FROM digital p JOIN mem_device_align d ON p.device_id = d.device_id;\n",
     );
+    // One-row diagnostic summary so an AI can orient itself with a single
+    // cheap query instead of four separate COUNT(*) round trips.
+    batch.push_str(
+        "CREATE OR REPLACE VIEW v_diag_summary AS\n\
+         SELECT (SELECT COUNT(*) FROM action_log) AS action_count,\n\
+                (SELECT MAX(ts_ns) FROM action_log) AS last_action_ts_ns,\n\
+                (SELECT COUNT(*) FROM protocol_frames) AS frame_count,\n\
+                (SELECT MAX(ts_ns) FROM protocol_frames) AS last_frame_ts_ns,\n\
+                (SELECT COUNT(*) FROM sync_anchors) AS sync_anchor_count,\n\
+                (SELECT COUNT(*) FROM v_digital_aligned) AS digital_sample_count,\n\
+                (SELECT COUNT(*) FROM segment_index) AS segment_count,\n\
+                (SELECT COALESCE(SUM(byte_size), 0) FROM segment_index) AS segment_bytes;\n",
+    );
     // AI diagnostic timeline: decoded protocol frames joined with the nearest
     // aligned digital sample (pin levels at that instant). One query answers
     // "what was the bus doing and what were the pins at this moment".
@@ -453,20 +523,23 @@ fn create_parquet_views(
         .map_err(|e| sql_err("parquet view", e))
 }
 
-pub fn query_sql(
-    meta: &MetaDb,
-    spt_dir: &Path,
-    sql: &str,
-    limit: usize,
-) -> Result<SqlResult, BenchError> {
-    let sql = validate_read_only_sql(sql)?;
-    let limit = limit.clamp(1, SQL_MAX_LIMIT);
-    let started = Instant::now();
+/// Reusable in-memory DuckDB snapshot. Rebuilding metadata tables and Parquet
+/// views on every `bench_sql` call dominated latency once the session had
+/// thousands of frames/anchors; the snapshot is reused until the metadata
+/// fingerprint changes (new segment, frame, anchor, action, ...).
+#[derive(Default)]
+pub struct DuckCache {
+    inner: Mutex<Option<CachedDuck>>,
+}
 
-    let spt_dir = std::fs::canonicalize(spt_dir).unwrap_or_else(|_| spt_dir.to_path_buf());
+struct CachedDuck {
+    fingerprint: String,
+    conn: Connection,
+}
+
+fn build_duck(meta: &MetaDb, spt_dir: &Path) -> Result<Connection, BenchError> {
     let segments_dir = spt_dir.join("segments");
-
-    let conn = Connection::open_in_memory().map_err(|e| sql_err("open duckdb", e))?;
+    let mut conn = Connection::open_in_memory().map_err(|e| sql_err("open duckdb", e))?;
     // Engine-level sandbox: only the .spt/segments directory may be read, no
     // external access/INSTALL/LOAD, and settings are locked before user SQL.
     conn.execute_batch(&format!(
@@ -479,12 +552,15 @@ pub fn query_sql(
         q(&segments_dir.to_string_lossy())
     ))
     .map_err(|e| sql_err("sandbox config", e))?;
-    create_metadata_tables(&conn, meta)?;
-    create_parquet_views(&conn, meta, &spt_dir)?;
+    create_metadata_tables(&mut conn, meta)?;
+    create_parquet_views(&conn, meta, spt_dir)?;
     conn.execute_batch("SET lock_configuration = true;")
         .map_err(|e| sql_err("lock configuration", e))?;
+    Ok(conn)
+}
 
-    let mut stmt = conn.prepare(&sql).map_err(|e| sql_err("prepare", e))?;
+fn run_query(conn: &Connection, sql: &str, limit: usize) -> Result<SqlResult, BenchError> {
+    let mut stmt = conn.prepare(sql).map_err(|e| sql_err("prepare", e))?;
     let mut rows_out: Vec<Vec<Value>> = Vec::new();
     let mut truncated = false;
     let columns;
@@ -508,15 +584,16 @@ pub fn query_sql(
             rows_out.push(vals);
         }
     }
-
-    // Byte budget truncation.
-    let mut result = SqlResult {
+    Ok(SqlResult {
         columns,
         row_count: rows_out.len(),
         rows: rows_out,
         truncated,
         elapsed_ms: 0.0,
-    };
+    })
+}
+
+fn truncate_to_budget(result: &mut SqlResult) {
     while serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(usize::MAX) > SQL_MAX_BYTES
         && !result.rows.is_empty()
     {
@@ -524,6 +601,54 @@ pub fn query_sql(
         result.row_count = result.rows.len();
         result.truncated = true;
     }
+}
+
+pub fn query_sql(
+    meta: &MetaDb,
+    spt_dir: &Path,
+    sql: &str,
+    limit: usize,
+) -> Result<SqlResult, BenchError> {
+    let sql = validate_read_only_sql(sql)?;
+    let limit = limit.clamp(1, SQL_MAX_LIMIT);
+    let started = Instant::now();
+    let spt_dir = std::fs::canonicalize(spt_dir).unwrap_or_else(|_| spt_dir.to_path_buf());
+    let conn = build_duck(meta, &spt_dir)?;
+    let mut result = run_query(&conn, &sql, limit)?;
+    truncate_to_budget(&mut result);
+    result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(result)
+}
+
+/// Cached variant of [`query_sql`]: reuses the DuckDB snapshot while the
+/// metadata fingerprint is unchanged, rebuilding only when new data arrived.
+pub fn query_sql_cached(
+    cache: &DuckCache,
+    meta: &MetaDb,
+    spt_dir: &Path,
+    sql: &str,
+    limit: usize,
+) -> Result<SqlResult, BenchError> {
+    let sql = validate_read_only_sql(sql)?;
+    let limit = limit.clamp(1, SQL_MAX_LIMIT);
+    let started = Instant::now();
+    let spt_dir = std::fs::canonicalize(spt_dir).unwrap_or_else(|_| spt_dir.to_path_buf());
+    let fingerprint = meta.fingerprint()?;
+    let mut guard = cache.inner.lock().unwrap();
+    let needs_rebuild = match guard.as_ref() {
+        Some(c) => c.fingerprint != fingerprint,
+        None => true,
+    };
+    if needs_rebuild {
+        let conn = build_duck(meta, &spt_dir)?;
+        *guard = Some(CachedDuck {
+            fingerprint,
+            conn,
+        });
+    }
+    let conn = &guard.as_ref().expect("duck cache populated").conn;
+    let mut result = run_query(conn, &sql, limit)?;
+    truncate_to_budget(&mut result);
     result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(result)
 }

@@ -179,3 +179,94 @@ fn protocol_frames_roundtrip_and_duckdb_query() {
     assert_eq!(res.rows[0][1], json!("spi"));
     assert_eq!(res.rows[0][2], json!("SPI MOSI=0xA5 MISO=0x5A"));
 }
+
+
+#[test]
+fn duck_cache_reuses_snapshot_until_metadata_changes() {
+    let dir = tempdir().unwrap();
+    let store = SptStore::open(dir.path().join("cache.spt"), SptConfig::default()).unwrap();
+    store
+        .meta()
+        .insert_protocol_frame("dev", "uart", 100, "UART 0x41", "41", "[]")
+        .unwrap();
+    let first = store
+        .query_sql("SELECT count(*) FROM protocol_frames", Some(10))
+        .unwrap();
+    assert_eq!(first.rows[0][0], json!(1));
+    // Second query with unchanged metadata must still see the same snapshot.
+    let second = store
+        .query_sql("SELECT count(*) FROM protocol_frames", Some(10))
+        .unwrap();
+    assert_eq!(second.rows[0][0], json!(1));
+    // New frame changes the fingerprint -> snapshot rebuilds and sees it.
+    store
+        .meta()
+        .insert_protocol_frame("dev", "uart", 200, "UART 0x42", "42", "[]")
+        .unwrap();
+    let third = store
+        .query_sql("SELECT count(*) FROM protocol_frames", Some(10))
+        .unwrap();
+    assert_eq!(third.rows[0][0], json!(2));
+    // New segment also invalidates the cache.
+    let import = parse_vcd(VCD, "dev", 0, Some(&map())).unwrap();
+    store.import_digital(&import, 0, 0, 1.0).unwrap();
+    let fourth = store
+        .query_sql("SELECT count(*) FROM v_digital_aligned", Some(10))
+        .unwrap();
+    assert_eq!(fourth.rows[0][0], json!(4));
+    // In-place UPDATE without a row-count change must still invalidate the
+    // cached snapshot (device alias edit, min/max pyramid growth, ...).
+    store
+        .upsert_device("dev", "Alias A", None, Some("note A"))
+        .unwrap();
+    let a = store
+        .query_sql("SELECT alias FROM devices WHERE device_id='dev'", Some(10))
+        .unwrap();
+    assert_eq!(a.rows[0][0], json!("Alias A"));
+    store
+        .upsert_device("dev", "Alias B", None, Some("note B"))
+        .unwrap();
+    let b = store
+        .query_sql("SELECT alias FROM devices WHERE device_id='dev'", Some(10))
+        .unwrap();
+    assert_eq!(b.rows[0][0], json!("Alias B"));
+}
+
+#[test]
+fn v_diag_summary_reports_counts_in_one_row() {
+    let dir = tempdir().unwrap();
+    let store = SptStore::open(dir.path().join("diag.spt"), SptConfig::default()).unwrap();
+    store
+        .meta()
+        .insert_protocol_frame("dev", "uart", 100, "UART 0x41", "41", "[]")
+        .unwrap();
+    store.meta().insert_sync_anchor("dev", 1, 1000).unwrap();
+    store
+        .meta()
+        .insert_action_log(&storage::ActionLogRow {
+            act_id: "act-1".into(),
+            ts_ns: 50,
+            device_id: "dev".into(),
+            action: "tx".into(),
+            params_json: "{}".into(),
+            ref_annotation_id: None,
+            before_summary: None,
+            after_summary: None,
+            state_rev: 1,
+        })
+        .unwrap();
+    let import = parse_vcd(VCD, "dev", 0, Some(&map())).unwrap();
+    store.import_digital(&import, 0, 0, 1.0).unwrap();
+    let res = store
+        .query_sql(
+            "SELECT action_count, frame_count, sync_anchor_count, digital_sample_count, segment_count FROM v_diag_summary",
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(res.row_count, 1, "{res:?}");
+    assert_eq!(res.rows[0][0], json!(1));
+    assert_eq!(res.rows[0][1], json!(1));
+    assert_eq!(res.rows[0][2], json!(1));
+    assert_eq!(res.rows[0][3], json!(4));
+    assert_eq!(res.rows[0][4], json!(1));
+}

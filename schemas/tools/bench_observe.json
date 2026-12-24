@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "bench_observe",
-  "description": "ReadOnly zero-arg wide-angle snapshot (< 1.5 KB). spectral_hints mounts in Stage 3; digital_edges mounts in Stage 5.",
+  "description": "ReadOnly zero-arg wide-angle snapshot (< 1.5 KB ObserveSummary). Includes devices/logs/anomalies, spectral_hints, digital_edges, sync health (sync_hw vs asof_fallback with reason_code), logic watch status, and history totals (ring_empty=true after a daemon restart: query bench_sql).",
   "type": "object",
   "x-permission": "ReadOnly",
   "properties": {

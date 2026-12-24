@@ -27,7 +27,7 @@ use storage::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -828,6 +828,8 @@ pub struct WorkspaceRuntime {
     logic_capture_lock: Mutex<()>,
     logic_watch: Mutex<Option<LogicWatchHandle>>,
     logic_watch_pause: AtomicBool,
+    logic_watch_captures: AtomicU64,
+    logic_watch_last_ts_ns: AtomicI64,
     logic_explicit_capture: AtomicBool,
     next_act_id: AtomicU64,
     next_ann_id: AtomicU64,
@@ -951,6 +953,8 @@ impl WorkspaceRuntime {
             logic_capture_lock: Mutex::new(()),
             logic_watch: Mutex::new(None),
             logic_watch_pause: AtomicBool::new(false),
+            logic_watch_captures: AtomicU64::new(0),
+            logic_watch_last_ts_ns: AtomicI64::new(0),
             logic_explicit_capture: AtomicBool::new(false),
             next_act_id: AtomicU64::new(prior_acts),
             next_ann_id: AtomicU64::new(0),
@@ -1551,13 +1555,18 @@ impl WorkspaceRuntime {
                                 let tag = format!("watch-{seq}");
                                 seq += 1;
                                 let start_ns = rt.clock.now_ns();
-                                let _ = rt.capture_logic_window(
+                                let res = rt.capture_logic_window(
                                     &lc,
                                     &dev_id,
                                     start_ns,
                                     duration_ms,
                                     &tag,
                                 );
+                                if res.get("error").is_none() {
+                                    rt.logic_watch_captures.fetch_add(1, Ordering::SeqCst);
+                                    rt.logic_watch_last_ts_ns
+                                        .store(rt.clock.now_ns(), Ordering::SeqCst);
+                                }
                             }
                         }
                     }
@@ -2068,6 +2077,47 @@ impl WorkspaceRuntime {
         } else {
             Some(digital_edges)
         };
+        // Background logic watch status (only when configured).
+        let logic_watch = cfg.logic_capture.as_ref().and_then(|lc| {
+            let interval_ms = lc.auto_capture_interval_ms.filter(|v| *v > 0)?;
+            let last = self.logic_watch_last_ts_ns.load(Ordering::SeqCst);
+            Some(core_model::LogicWatchSummary {
+                enabled: true,
+                interval_ms: Some(interval_ms),
+                duration_ms: lc.duration_ms,
+                captures: self.logic_watch_captures.load(Ordering::SeqCst),
+                last_capture_ts_ns: (last > 0).then_some(last),
+            })
+        });
+        // History hint: the `.spt` package persists frames/anchors/actions
+        // across daemon restarts while the RAM ring starts empty. Always report
+        // the persisted totals (cheap SQLite counts) and flag when the live
+        // ring has nothing yet, so the AI knows to query `bench_sql` instead of
+        // assuming the session is new.
+        // Only live ring *data* counts: transient port-state anomalies (e.g. a
+        // port still Offline right after open) must not hide an empty ring.
+        let ring_empty = devices.iter().all(|d| d.logs.is_empty())
+            && digital_edges.is_none()
+            && spectral_hints.is_none();
+        let history = self
+            .store
+            .meta()
+            .history_stats()
+            .ok()
+            .filter(|h| {
+                h.protocol_frames > 0
+                    || h.sync_anchors > 0
+                    || h.action_log > 0
+                    || h.segments > 0
+            })
+            .map(|h| core_model::HistoryHint {
+                protocol_frames: h.protocol_frames,
+                sync_anchors: h.sync_anchors,
+                action_log: h.action_log,
+                segments: h.segments,
+                last_ts_ns: h.last_ts_ns,
+                ring_empty,
+            });
         let mut summary = ObserveSummary {
             state_rev: snap.state_rev,
             focus_window,
@@ -2075,6 +2125,8 @@ impl WorkspaceRuntime {
             spectral_hints,
             digital_edges,
             sync,
+            logic_watch,
+            history,
             truncated: false,
         };
         summary.enforce_budget(OBSERVE_MAX_BYTES);

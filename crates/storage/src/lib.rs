@@ -11,7 +11,7 @@ pub use digital::{
     parse_channel_map, parse_csv_digital, parse_vcd, DigitalImport, DigitalImportStats,
     DigitalTransition, MAX_VCD_BYTES,
 };
-pub use duck::{duckdb_available, query_sql, SqlResult};
+pub use duck::{duckdb_available, query_sql, query_sql_cached, DuckCache, SqlResult};
 pub use meta::*;
 pub use spt::{spt_dir_for_workspace, FlushStats, SptConfig, SptStore};
 

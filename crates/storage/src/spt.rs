@@ -1,7 +1,7 @@
 //! `.spt/` session package orchestrator: hot-tail WAL, Parquet sealing,
 //! MinMax pyramid, ring eviction, crash recovery and SQL query entry point.
 
-use crate::duck::{self, SqlResult, SQL_DEFAULT_LIMIT};
+use crate::duck::{self, DuckCache, SqlResult, SQL_DEFAULT_LIMIT};
 use crate::hot_tail::{
     append_hot_records, recover_hot_tail, truncate_hot_tail, HotPayload,
 };
@@ -64,6 +64,7 @@ pub struct SptStore {
     meta: MetaDb,
     config: SptConfig,
     inner: Mutex<SptInner>,
+    duck_cache: DuckCache,
 }
 
 /// Workspace `<stem>.spt/` directory next to `workspace.toml`.
@@ -145,6 +146,7 @@ impl SptStore {
             dir,
             meta,
             config,
+            duck_cache: DuckCache::default(),
             inner: Mutex::new(SptInner {
                 pending_samples: Vec::new(),
                 pending_events: Vec::new(),
@@ -402,7 +404,8 @@ impl SptStore {
 
     pub fn query_sql(&self, sql: &str, limit: Option<usize>) -> Result<SqlResult, BenchError> {
         self.flush()?;
-        duck::query_sql(
+        duck::query_sql_cached(
+            &self.duck_cache,
             &self.meta,
             &self.dir,
             sql,

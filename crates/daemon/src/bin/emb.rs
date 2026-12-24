@@ -720,16 +720,17 @@ fn print_help() {
          \x20 emb sql [--sql] <SELECT ...> [--limit N] [--workspace PATH]\n\
          \x20 emb act --device-id <dev> --action <tx|repl_exec|flash|reset|release_probe|reattach>\n\
          \x20         [--port-id <port>] [--payload STR] [--elf-path FILE] [--ref-annotation-id ID]\n\
-         \x20         [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\
+         \x20         [--with-logic] [--grant-tx=<dev>]... [--grant-flash=<dev>]... [--workspace PATH]\n\
          \x20 emb ctl scan | apply-config --file FILE | update-note --device-id D --note TEXT |\n\
          \x20         add-annotation --label L --start-ts NS --end-ts NS [--device-id D]\n\
+         \x20         capture-logic --device-id D [--duration-ms N] [--sample-rate-hz F]\n\
          \x20         import-vcd --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
          \x20                    [--sample-rate-hz F] [--channels D1=UART_TX,D2=SYNC]\n\
          \x20         import-csv --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
          \x20                    [--sample-rate-hz F] [--channels D1=UART_TX,D2=SYNC]\n\
          \x20         lock | unlock | pause --device-id D [--port-id P] | resume --device-id D [--port-id P]\n\
          \x20 emb doctor [--json] [--workspace PATH]\n\
-         \x20 emb mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
+         \x20 emb mcp [--workspace PATH] [--socket PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
          \n\
          Workspace resolution walks upward from cwd for workspace.toml and never falls back.\n\
          IPC uses a local Unix socket ($EMB_SOCKET overrides). Start `embd` first."

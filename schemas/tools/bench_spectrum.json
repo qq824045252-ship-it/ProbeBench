@@ -6,12 +6,13 @@
   "x-permission": "ReadOnly",
   "required": ["endpoint_id", "channel_id"],
   "properties": {
-    "endpoint_id": { "type": "string" },
-    "channel_id": { "type": "string" },
-    "window_sec": { "type": "number", "default": 2.0 },
-    "top_n": { "type": "integer", "default": 5, "minimum": 1, "maximum": 20 },
+    "endpoint_id": { "type": "string", "description": "Endpoint id (`<device>.<port>`, e.g. main_mcu.rtt); list via bench_sql channels." },
+    "channel_id": { "type": "string", "description": "Channel id (e.g. ch0); list via bench_sql channels." },
+    "window_sec": { "type": "number", "default": 2.0, "description": "Lookback window in seconds." },
+    "top_n": { "type": "integer", "default": 5, "minimum": 1, "maximum": 20, "description": "Number of strongest peaks to return." },
     "filter": {
       "type": "object",
+      "description": "Optional biquad filter comparison (before/after peaks and attenuation_db).",
       "required": ["kind", "cutoff_hz"],
       "properties": {
         "kind": { "type": "string", "enum": ["lowpass", "highpass", "bandpass"] },

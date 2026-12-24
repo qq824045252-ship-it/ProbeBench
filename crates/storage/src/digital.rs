@@ -8,6 +8,11 @@ use core_model::{BenchError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+/// Maximum VCD/CSV text size accepted from an external capture or import.
+/// Keeps the daemon's peak memory bounded on multi-minute logic captures;
+/// larger files are rejected with a structured error instead of OOM-ing.
+pub const MAX_VCD_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigitalTransition {
     pub ts_ns: i64,
@@ -152,43 +157,42 @@ fn parse_vcd_range(tok: &str) -> Option<(i64, i64)> {
 }
 
 /// Parse a Value Change Dump (`.vcd`) file into transitions on one bank.
+///
+/// Streams through `text` one token at a time (no full-file token vector), so
+/// peak memory is proportional to the transition count rather than the number
+/// of whitespace-separated tokens in header/comments.
 pub fn parse_vcd(
     text: &str,
     device_id: &str,
     bank_id: u8,
     channel_map: Option<&[(u8, String)]>,
 ) -> Result<DigitalImport, BenchError> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let mut i = 0usize;
+    let mut it = text.split_whitespace();
     let mut timescale_ns = 1.0f64;
     let mut vars: HashMap<String, VarInfo> = HashMap::new();
     let mut used: BTreeMap<u8, String> = BTreeMap::new();
     let mut next_bit: u8 = 0;
 
     // Header.
-    while i < tokens.len() {
-        let tok = tokens[i];
+    while let Some(tok) = it.next() {
         match tok {
             "$timescale" => {
-                i += 1;
-                let start = i;
-                while i < tokens.len() && tokens[i] != "$end" {
-                    i += 1;
+                let mut parts: Vec<&str> = Vec::new();
+                for t in it.by_ref() {
+                    if t == "$end" {
+                        break;
+                    }
+                    parts.push(t);
                 }
-                timescale_ns = parse_timescale(&tokens[start..i])?;
-                if i < tokens.len() {
-                    i += 1;
-                }
+                timescale_ns = parse_timescale(&parts)?;
             }
             "$var" => {
-                i += 1;
-                let start = i;
-                while i < tokens.len() && tokens[i] != "$end" {
-                    i += 1;
-                }
-                let parts = &tokens[start..i];
-                if i < tokens.len() {
-                    i += 1;
+                let mut parts: Vec<&str> = Vec::new();
+                for t in it.by_ref() {
+                    if t == "$end" {
+                        break;
+                    }
+                    parts.push(t);
                 }
                 if parts.len() < 4 {
                     continue;
@@ -239,27 +243,21 @@ pub fn parse_vcd(
                 }
             }
             "$scope" | "$upscope" | "$date" | "$version" | "$comment" | "$attrbegin" => {
-                i += 1;
-                while i < tokens.len() && tokens[i] != "$end" {
-                    i += 1;
-                }
-                if i < tokens.len() {
-                    i += 1;
+                for t in it.by_ref() {
+                    if t == "$end" {
+                        break;
+                    }
                 }
             }
             "$enddefinitions" => {
-                i += 1;
-                while i < tokens.len() && tokens[i] != "$end" {
-                    i += 1;
-                }
-                if i < tokens.len() {
-                    i += 1;
+                for t in it.by_ref() {
+                    if t == "$end" {
+                        break;
+                    }
                 }
                 break;
             }
-            _ => {
-                i += 1;
-            }
+            _ => {}
         }
     }
 
@@ -288,8 +286,7 @@ pub fn parse_vcd(
         }
     };
 
-    while i < tokens.len() {
-        let tok = tokens[i];
+    while let Some(tok) = it.next() {
         if let Some(rest) = tok.strip_prefix('#') {
             if seen_value {
                 flush_state(&mut transitions, &mut emitted, current_ts_ns, mask);
@@ -306,18 +303,17 @@ pub fn parse_vcd(
             }
             last_vcd_time = vcd_time;
             current_ts_ns = (vcd_time as f64 * timescale_ns).round() as i64;
-            i += 1;
             continue;
         }
         if tok.starts_with('$') {
             // `$dumpvars`, `$dumpon`, `$dumpoff`, `$end`, comments.
             if tok == "$comment" || tok == "$attrbegin" {
-                i += 1;
-                while i < tokens.len() && tokens[i] != "$end" {
-                    i += 1;
+                for t in it.by_ref() {
+                    if t == "$end" {
+                        break;
+                    }
                 }
             }
-            i += 1;
             continue;
         }
         let first = tok.chars().next().unwrap_or(' ');
@@ -327,21 +323,18 @@ pub fn parse_vcd(
                 let bit_val = first == '1';
                 if let Some(Some(bit)) = var.bits.first() {
                     if *bit < 64 {
-                        let old = mask;
                         if bit_val {
                             mask |= 1u64 << *bit;
                         } else {
                             mask &= !(1u64 << *bit);
                         }
-                        let _ = old;
                         seen_value = true;
                     }
                 }
             }
-            i += 1;
         } else if matches!(first, 'b' | 'B') {
             let bits_str = &tok[1..];
-            let id = tokens.get(i + 1).copied().unwrap_or("");
+            let id = it.next().unwrap_or("");
             if let Some(var) = vars.get(id) {
                 let chars: Vec<char> = bits_str.chars().collect();
                 for (j, bit_slot) in var.bits.iter().enumerate() {
@@ -362,11 +355,8 @@ pub fn parse_vcd(
                     seen_value = true;
                 }
             }
-            i += 2;
         } else if matches!(first, 'r' | 'R') {
-            i += 2;
-        } else {
-            i += 1;
+            let _ = it.next();
         }
     }
     if seen_value || transitions.is_empty() {

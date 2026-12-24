@@ -227,6 +227,25 @@ fn corrupt_hot_tail_suffix_is_truncated_without_losing_valid_records() {
 }
 
 #[test]
+fn full_mode_stops_at_disk_floor_and_records_gap() {
+    let dir = tempdir().unwrap();
+    let mut cfg = SptConfig::default();
+    cfg.mode = RecordingMode::Full;
+    // An impossibly high free-space floor guarantees the stop path triggers.
+    cfg.disk_free_floor_gb = 1.0e12;
+    let store = SptStore::open(dir.path().join("full.spt"), cfg).unwrap();
+    let samples: Vec<SamplePoint> = (0..10i64)
+        .map(|i| sample("dev.uart", "ch0", i * 1000, i as f64))
+        .collect();
+    store.append_samples(&samples).unwrap();
+    let gaps = store.meta().list_gaps().unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(gaps[0].reason.contains("disk_free_floor"), "{}", gaps[0].reason);
+    let res = store.query_sql("SELECT count(*) FROM samples", Some(10)).unwrap();
+    assert_eq!(res.rows[0][0], serde_json::json!(0));
+}
+
+#[test]
 fn ring_mode_evicts_whole_oldest_segments() {
     let dir = tempdir().unwrap();
     let mut cfg = SptConfig::default();

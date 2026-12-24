@@ -111,6 +111,54 @@ fn spi_vcd(mosi: u8, miso: u8) -> String {
     s
 }
 
+fn i2c_vcd(addr7: u8, data: &[u8]) -> String {
+    // SDA = bit 0, SCL = bit 1
+    let mut s = String::from(
+        "$timescale 1 ns $end\n\
+         $scope module top $end\n\
+         $var wire 1 ! SDA $end\n\
+         $var wire 1 \" SCL $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n\
+         #0\n1!\n1\"\n",
+    );
+    let mut t = 100i64;
+    // start: SDA low while SCL high
+    s.push_str(&format!("#{t}\n0!\n"));
+    t += 100;
+    let mut bytes = vec![addr7 << 1];
+    bytes.extend_from_slice(data);
+    for byte in bytes {
+        for b in (0..8).rev() {
+            s.push_str(&format!("#{t}\n0\"\n"));
+            t += 50;
+            let bit = (byte >> b) & 1 == 1;
+            s.push_str(&format!("#{t}\n{}!\n", if bit { 1 } else { 0 }));
+            t += 50;
+            s.push_str(&format!("#{t}\n1\"\n"));
+            t += 50;
+            s.push_str(&format!("#{t}\n0\"\n"));
+            t += 50;
+        }
+        // ack = SDA low
+        s.push_str(&format!("#{t}\n0!\n"));
+        t += 50;
+        s.push_str(&format!("#{t}\n1\"\n"));
+        t += 50;
+        s.push_str(&format!("#{t}\n0\"\n"));
+        t += 50;
+        s.push_str(&format!("#{t}\n1!\n"));
+        t += 50;
+    }
+    // stop: SCL high then SDA rising while SCL high
+    s.push_str(&format!("#{t}\n0!\n"));
+    t += 50;
+    s.push_str(&format!("#{t}\n1\"\n"));
+    t += 50;
+    s.push_str(&format!("#{t}\n1!\n"));
+    s
+}
+
 fn fake_sigrok_script(dir: &Path, fixture_vcd: &Path) -> std::path::PathBuf {
     let script = dir.join("fake-sigrok-cli");
     let content = format!(
@@ -136,6 +184,209 @@ fn fake_sigrok_script(dir: &Path, fixture_vcd: &Path) -> std::path::PathBuf {
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).unwrap();
     script
+}
+
+fn slow_fake_sigrok_script(dir: &Path, fixture_vcd: &Path) -> std::path::PathBuf {
+    let script = dir.join("slow-sigrok-cli");
+    let content = format!(
+        "#!/bin/sh\n\
+         sleep 0.25\n\
+         out=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"--output-file\" ]; then\n\
+             shift\n\
+             out=\"$1\"\n\
+           fi\n\
+           shift\n\
+         done\n\
+         cp '{}' \"$out\"\n\
+         exit 0\n",
+        fixture_vcd.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[test]
+fn act_with_logic_cleans_temp_files_when_action_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("fixture.vcd");
+    std::fs::write(&fixture, spi_vcd(0xA5, 0x5A)).unwrap();
+    let script = fake_sigrok_script(dir.path(), &fixture);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", "/dev/ttyEMB_NONEXISTENT_99"),
+        logic_capture_toml(Some(&script))
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+
+    let err = rt
+        .act(ActParams {
+            device_id: "dev".into(),
+            port_id: Some("uart".into()),
+            action: "tx".into(),
+            payload: Some("hi".into()),
+            with_logic: true,
+            grants: vec![GrantSpec {
+                kind: "tx".into(),
+                device_id: "dev".into(),
+            }],
+            ..Default::default()
+        })
+        .expect_err("tx on an offline port must fail");
+    assert_eq!(err.code, core_model::ErrorCode::ProbeBusy);
+
+    let tmp = dir.path().join("workspace.spt").join("logic_tmp");
+    let leftovers: Vec<String> = std::fs::read_dir(&tmp)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "logic capture temp files leaked: {leftovers:?}"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn concurrent_with_logic_returns_busy_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let fixture = dir.path().join("fixture.vcd");
+    std::fs::write(&fixture, spi_vcd(0xA5, 0x5A)).unwrap();
+    let script = slow_fake_sigrok_script(dir.path(), &fixture);
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(Some(&script))
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let rt1 = rt.clone();
+    let first = std::thread::spawn(move || {
+        rt1.act(ActParams {
+            device_id: "dev".into(),
+            port_id: Some("uart".into()),
+            action: "tx".into(),
+            payload: Some("hi".into()),
+            with_logic: true,
+            grants: vec![GrantSpec {
+                kind: "tx".into(),
+                device_id: "dev".into(),
+            }],
+            ..Default::default()
+        })
+    });
+    // Give the first call time to acquire the capture lock and start sigrok.
+    assert!(wait_until(Duration::from_secs(3), || {
+        dir.path().join("workspace.spt").join("logic_tmp").exists()
+            && std::fs::read_dir(dir.path().join("workspace.spt").join("logic_tmp"))
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false)
+    }));
+    let err = rt
+        .act(ActParams {
+            device_id: "dev".into(),
+            port_id: Some("uart".into()),
+            action: "tx".into(),
+            payload: Some("hi".into()),
+            with_logic: true,
+            grants: vec![GrantSpec {
+                kind: "tx".into(),
+                device_id: "dev".into(),
+            }],
+            ..Default::default()
+        })
+        .expect_err("second concurrent capture must be rejected");
+    assert_eq!(err.code, core_model::ErrorCode::ProbeBusy);
+    assert!(err.detail.contains("busy"), "{}", err.detail);
+    let first = first.join().unwrap();
+    assert!(first.is_ok(), "first capture failed: {first:?}");
+    rt.shutdown();
+}
+
+#[test]
+fn i2c_vcd_imports_and_decodes_through_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let vcd_path = dir.path().join("i2c.vcd");
+    std::fs::write(&vcd_path, i2c_vcd(0x50, &[0x01, 0x02])).unwrap();
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "channels": "D0=SDA,D1=SCL"
+            }),
+        )
+        .expect("import i2c vcd");
+    assert_eq!(res["i2c_transactions"], json!(1), "{res}");
+    assert_eq!(res["decoded_frames"], json!(1), "{res}");
+    let res = rt
+        .sql(
+            "SELECT protocol, summary FROM protocol_frames WHERE protocol = 'i2c'",
+            10,
+        )
+        .unwrap();
+    assert_eq!(res.row_count, 1);
+    assert_eq!(res.rows[0][1], json!("I2C 0x50 W [01 02]"));
+    rt.shutdown();
+}
+
+#[test]
+fn import_rejects_oversized_vcd_with_structured_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        logic_capture_toml(None)
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    let big = dir.path().join("huge.vcd");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(storage::MAX_VCD_BYTES as u64 + 1).unwrap();
+    drop(f);
+    let err = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({"path": big.to_str().unwrap()}),
+        )
+        .expect_err("oversized VCD must be rejected");
+    assert_eq!(err.code, core_model::ErrorCode::ProbeBusy);
+    assert!(err.detail.contains("too large"), "{}", err.detail);
+    rt.shutdown();
 }
 
 #[test]

@@ -138,6 +138,78 @@ pub fn run_doctor(workspace: Option<&Path>) -> DoctorReport {
         Some("sudo pacman -S sigrok-cli  # optional for logic capture"),
     ));
 
+    // Does sigrok-cli actually see a logic analyzer right now? Merely having
+    // the binary installed says nothing about the USB device being present.
+    let logic_scan = match &sigrok {
+        Some(bin) => match Command::new(bin).arg("--scan").output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let analyzers: Vec<String> = text
+                    .lines()
+                    .filter(|l| {
+                        let l = l.trim();
+                        l.contains(':') && !l.starts_with("The following") && !l.starts_with("demo")
+                    })
+                    .map(|l| l.split_whitespace().next().unwrap_or(l.trim()).to_string())
+                    .collect();
+                (true, analyzers)
+            }
+            Ok(out) => (false, vec![format!("sigrok-cli --scan failed: {}", String::from_utf8_lossy(&out.stderr).trim())]),
+            Err(e) => (false, vec![format!("cannot run sigrok-cli --scan: {e}")]),
+        },
+        None => (false, Vec::new()),
+    };
+    if sigrok.is_some() {
+        checks.push(check(
+            "logic_capture_device",
+            !logic_scan.1.is_empty(),
+            if !logic_scan.1.is_empty() {
+                format!("sigrok-cli detected: {}", logic_scan.1.join(", "))
+            } else if logic_scan.0 {
+                "sigrok-cli --scan found no logic analyzer (only the demo driver)".into()
+            } else {
+                "sigrok-cli --scan reported an error".into()
+            },
+            Some("Plug in the logic analyzer (fx2lafw/demo), check USB permissions, then run `sigrok-cli --scan`"),
+        ));
+    }
+
+    let probe_rs_enabled = cfg!(feature = "probe-rs-backend");
+    checks.push(check(
+        "probe_rs_backend",
+        probe_rs_enabled,
+        if probe_rs_enabled {
+            "daemon built with the probe-rs backend (SWD flash/reset/RTT)".into()
+        } else {
+            "daemon built WITHOUT the probe-rs backend (SWD flash/reset/RTT unavailable)".into()
+        },
+        Some("./scripts/install-headless.sh  # builds with --features probe-rs-backend"),
+    ));
+
+    #[cfg(feature = "probe-rs-backend")]
+    {
+        let probes = transport::probe_rs_backend::ProbeRsBackend::probes_available();
+        checks.push(check(
+            "debug_probe",
+            probes > 0,
+            if probes > 0 {
+                format!("{probes} debug probe(s) visible to probe-rs")
+            } else {
+                "probe-rs saw 0 debug probes (ST-Link/DAPLink not connected or USB permissions)".into()
+            },
+            Some("Connect an ST-Link/DAPLink over SWD and verify udev rules (see cmsis_dap_udev)"),
+        ));
+    }
+    #[cfg(not(feature = "probe-rs-backend"))]
+    {
+        checks.push(check(
+            "debug_probe",
+            false,
+            "probe-rs backend is not compiled in; cannot enumerate debug probes".into(),
+            Some("./scripts/install-headless.sh  # builds with --features probe-rs-backend"),
+        ));
+    }
+
     let roots = transport::discovery::DiscoveryRoots::system();
     let devices = transport::discovery::discover_devices(&roots);
     let port_count: usize = devices.iter().map(|d| d.ports.len()).sum();
@@ -217,6 +289,8 @@ mod tests {
             "cmsis_dap_udev",
             "libduckdb",
             "logic_capture_cli",
+            "probe_rs_backend",
+            "debug_probe",
             "serial_devices",
         ] {
             assert!(names.contains(&expected), "missing check {expected}: {names:?}");

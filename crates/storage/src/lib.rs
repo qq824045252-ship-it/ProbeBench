@@ -9,7 +9,7 @@ pub mod spt;
 
 pub use digital::{
     parse_channel_map, parse_csv_digital, parse_vcd, DigitalImport, DigitalImportStats,
-    DigitalTransition,
+    DigitalTransition, MAX_VCD_BYTES,
 };
 pub use duck::{duckdb_available, query_sql, SqlResult};
 pub use meta::*;

@@ -7,7 +7,7 @@ use crate::config::{
     save_workspace_file, workspace_not_found,
 };
 use crate::rpc::{ActParams, ActResult, SpectrumParams};
-use core_model::config::{DeviceConfig, PortConfig, WorkspaceConfig};
+use core_model::config::{DeviceConfig, LogicCaptureConfig, PortConfig, WorkspaceConfig};
 use core_model::symbols::{
     parse_elf_symbols, resolve_watch_symbols, ElfSymbolTable, ResolvedWatchSymbol,
 };
@@ -153,6 +153,61 @@ impl ProbeBackend for UnavailableProbeBackend {
     fn reattach(&self) -> Result<(), BenchError> {
         Err(self.err())
     }
+}
+
+struct LogicCaptureGuard {
+    lc: LogicCaptureConfig,
+    backend_name: String,
+    capture_start_ns: i64,
+    vcd_path: PathBuf,
+    handle: Option<
+        JoinHandle<(PathBuf, Result<(), crate::BenchError>)>,
+    >,
+}
+
+impl LogicCaptureGuard {
+    fn join(&mut self) -> Option<std::thread::Result<(PathBuf, Result<(), crate::BenchError>)>> {
+        self.handle.take().map(|h| h.join())
+    }
+}
+
+impl Drop for LogicCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.vcd_path);
+        let _ = std::fs::remove_file(self.vcd_path.with_extension("stderr.log"));
+    }
+}
+
+fn read_capture_text(path: &Path, what: &str) -> Result<String, BenchError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        BenchError::new(
+            ErrorCode::ProbeBusy,
+            format!("cannot read {what} {}: {e}", path.display()),
+            "Check the capture file path and permissions.",
+        )
+    })?;
+    if meta.len() > storage::MAX_VCD_BYTES as u64 {
+        return Err(BenchError::new(
+            ErrorCode::ProbeBusy,
+            format!(
+                "{what} file too large ({} bytes > {} bytes limit): {}",
+                meta.len(),
+                storage::MAX_VCD_BYTES,
+                path.display()
+            ),
+            "Capture shorter windows or reduce `[logic_capture] sample_rate_hz`.",
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| {
+        BenchError::new(
+            ErrorCode::ProbeBusy,
+            format!("cannot read {what} {}: {e}", path.display()),
+            "Check the capture file path and permissions.",
+        )
+    })
 }
 
 pub struct PortRuntime {
@@ -738,6 +793,7 @@ pub struct WorkspaceRuntime {
     resolved_watches: Mutex<HashMap<String, Vec<ResolvedWatchSymbol>>>,
     action_log: Mutex<Vec<ActionRecord>>,
     sync_status: Mutex<HashMap<String, SyncStatus>>,
+    logic_capture_lock: Mutex<()>,
     next_act_id: AtomicU64,
     next_ann_id: AtomicU64,
     discovery_roots: DiscoveryRoots,
@@ -844,6 +900,7 @@ impl WorkspaceRuntime {
             resolved_watches: Mutex::new(HashMap::new()),
             action_log: Mutex::new(Vec::new()),
             sync_status: Mutex::new(HashMap::new()),
+            logic_capture_lock: Mutex::new(()),
             next_act_id: AtomicU64::new(prior_acts),
             next_ann_id: AtomicU64::new(0),
             discovery_roots: roots,
@@ -2030,7 +2087,21 @@ impl WorkspaceRuntime {
             "act-{}",
             self.next_act_id.fetch_add(1, Ordering::SeqCst) + 1
         );
-        let logic_thread = if params.with_logic {
+        // A single logic analyzer cannot serve two overlapping captures; fail
+        // fast with a structured busy error instead of letting two sigrok-cli
+        // processes race over USB.
+        let _logic_capture_guard = if params.with_logic {
+            Some(self.logic_capture_lock.try_lock().map_err(|_| {
+                BenchError::new(
+                    ErrorCode::ProbeBusy,
+                    "logic analyzer is busy: another --with-logic capture is in progress",
+                    "Wait for the current capture to finish and retry.",
+                )
+            })?)
+        } else {
+            None
+        };
+        let logic_capture = if params.with_logic {
             let lc = cfg.logic_capture.clone().ok_or_else(|| {
                 BenchError::new(
                     ErrorCode::ProbeBusy,
@@ -2084,7 +2155,13 @@ impl WorkspaceRuntime {
                 })?;
             let lead = (duration_ms / 10).clamp(5, 50);
             std::thread::sleep(Duration::from_millis(lead));
-            Some((lc, backend_name, capture_start_ns, handle))
+            Some(LogicCaptureGuard {
+                lc,
+                backend_name,
+                capture_start_ns,
+                vcd_path,
+                handle: Some(handle),
+            })
         } else {
             None
         };
@@ -2242,9 +2319,12 @@ impl WorkspaceRuntime {
                 obj.insert(k, v);
             }
         }
-        if let Some((lc, backend_name, capture_start_ns, handle)) = logic_thread {
-            let logic_json = match handle.join() {
-                Ok((vcd_path, Ok(()))) => match std::fs::read_to_string(&vcd_path) {
+        if let Some(mut cap) = logic_capture {
+            let lc = cap.lc.clone();
+            let backend_name = cap.backend_name.clone();
+            let capture_start_ns = cap.capture_start_ns;
+            let logic_json = match cap.join() {
+                Some(Ok((vcd_path, Ok(())))) => match read_capture_text(&vcd_path, "capture VCD") {
                     Ok(vcd_text) => {
                         let channel_map = lc
                             .channels
@@ -2288,24 +2368,22 @@ impl WorkspaceRuntime {
                     }
                     Err(e) => json!({
                         "backend": backend_name,
-                        "error": format!("cannot read capture VCD: {e}"),
+                        "error": format!("cannot read capture VCD: {}", e.detail),
                     }),
                 },
-                Ok((_, Err(e))) => json!({
+                Some(Ok((_, Err(e)))) => json!({
                     "backend": backend_name,
                     "error": e.detail,
                 }),
-                Err(_) => json!({
+                Some(Err(_)) => json!({
                     "backend": backend_name,
                     "error": "logic capture thread panicked",
                 }),
+                None => json!({
+                    "backend": backend_name,
+                    "error": "logic capture thread was already joined",
+                }),
             };
-            let _ = std::fs::remove_file(
-                self.store
-                    .dir()
-                    .join("logic_tmp")
-                    .join(format!("{act_id}.vcd")),
-            );
             if let Some(obj) = after.as_object_mut() {
                 obj.insert("logic".into(), logic_json);
             }
@@ -2492,13 +2570,7 @@ impl WorkspaceRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| invalid_param("import requires `path`"))?;
         let path = resolve_relative(&self.workspace_path, path_str);
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            BenchError::new(
-                ErrorCode::ProbeBusy,
-                format!("cannot read {}: {e}", path.display()),
-                "Check the file path.",
-            )
-        })?;
+        let text = read_capture_text(&path, if is_vcd { "VCD file" } else { "CSV file" })?;
         let cfg = self.config.lock().unwrap().clone();
         let dev_id = device_id
             .map(|s| s.to_string())

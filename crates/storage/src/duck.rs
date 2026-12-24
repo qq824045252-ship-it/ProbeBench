@@ -169,6 +169,17 @@ fn value_ref_to_json(v: ValueRef<'_>) -> Value {
     }
 }
 
+fn push_insert_rows(batch: &mut String, table: &str, rows: &[String]) {
+    const CHUNK: usize = 400;
+    for chunk in rows.chunks(CHUNK) {
+        batch.push_str("INSERT INTO ");
+        batch.push_str(table);
+        batch.push_str(" VALUES ");
+        batch.push_str(&chunk.join(", "));
+        batch.push_str(";\n");
+    }
+}
+
 fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchError> {
     let mut batch = String::new();
     batch.push_str(
@@ -186,15 +197,20 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
          CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT);\n",
     );
 
+    let mut rows: Vec<String> = Vec::new();
     for s in meta.list_sessions()? {
-        batch.push_str(&format!(
-            "INSERT INTO sessions VALUES({}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {})",
             q(&s.session_id),
             s.started_at_ns,
             q(&s.recording_mode),
             q(&s.workspace_path)
         ));
     }
+    push_insert_rows(&mut batch, "sessions", &rows);
+
+    rows.clear();
+    let mut align_rows: Vec<String> = Vec::new();
     for d in meta.list_devices()? {
         let row = format!(
             "({}, {}, {}, {}, {}, {}, {})",
@@ -206,31 +222,40 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             d.time_offset_ns,
             d.time_scale
         );
-        batch.push_str(&format!("INSERT INTO devices VALUES{row};\n"));
-        batch.push_str(&format!("INSERT INTO mem_device_align VALUES{row};\n"));
+        rows.push(row.clone());
+        align_rows.push(row);
     }
+    push_insert_rows(&mut batch, "devices", &rows);
+    push_insert_rows(&mut batch, "mem_device_align", &align_rows);
+
+    rows.clear();
     for c in meta.list_channels()? {
-        batch.push_str(&format!(
-            "INSERT INTO channels VALUES({}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {})",
             q(&c.endpoint_id),
             q(&c.channel_id),
             q_opt(c.unit.as_deref())
         ));
     }
+    push_insert_rows(&mut batch, "channels", &rows);
+
+    rows.clear();
     for m in meta.list_digital_signal_map()? {
-        let row = format!(
+        rows.push(format!(
             "({}, {}, {}, {})",
             q(&m.device_id),
             m.bank_id,
             m.bit_index,
             q(&m.signal_name)
-        );
-        batch.push_str(&format!("INSERT INTO digital_signal_map VALUES{row};\n"));
-        batch.push_str(&format!("INSERT INTO mem_digital_signal_map VALUES{row};\n"));
+        ));
     }
+    push_insert_rows(&mut batch, "digital_signal_map", &rows);
+    push_insert_rows(&mut batch, "mem_digital_signal_map", &rows);
+
+    rows.clear();
     for a in meta.list_annotations()? {
-        batch.push_str(&format!(
-            "INSERT INTO annotations VALUES({}, {}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {}, {})",
             q(&a.annotation_id),
             q_opt(a.device_id.as_deref()),
             a.start_ts_ns,
@@ -239,9 +264,12 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             if a.processed { "TRUE" } else { "FALSE" }
         ));
     }
+    push_insert_rows(&mut batch, "annotations", &rows);
+
+    rows.clear();
     for (idx, g) in meta.list_gaps()?.into_iter().enumerate() {
-        batch.push_str(&format!(
-            "INSERT INTO gaps VALUES({}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {})",
             idx + 1,
             q(&g.endpoint_id),
             g.start_ts_ns,
@@ -249,9 +277,12 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             q(&g.reason)
         ));
     }
+    push_insert_rows(&mut batch, "gaps", &rows);
+
+    rows.clear();
     for a in meta.list_action_log()? {
-        batch.push_str(&format!(
-            "INSERT INTO action_log VALUES({}, {}, {}, {}, {}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {}, {}, {}, {}, {})",
             q(&a.act_id),
             a.ts_ns,
             q(&a.device_id),
@@ -263,9 +294,12 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             a.state_rev
         ));
     }
+    push_insert_rows(&mut batch, "action_log", &rows);
+
+    rows.clear();
     for s in meta.list_segments()? {
-        batch.push_str(&format!(
-            "INSERT INTO segment_index VALUES({}, {}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {}, {})",
             s.segment_seq,
             q(&s.kind),
             q(&s.file_path),
@@ -274,9 +308,12 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             s.byte_size
         ));
     }
+    push_insert_rows(&mut batch, "segment_index", &rows);
+
+    rows.clear();
     for m in meta.list_minmax()? {
-        batch.push_str(&format!(
-            "INSERT INTO minmax_pyramid VALUES({}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {})",
             q(&m.endpoint_id),
             q(&m.channel_id),
             m.bucket_ns,
@@ -284,19 +321,25 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             m.max_val
         ));
     }
+    push_insert_rows(&mut batch, "minmax_pyramid", &rows);
+
+    rows.clear();
     for dev in meta.list_devices()? {
         for (seq, mcu_us) in meta.list_sync_anchors(&dev.device_id)? {
-            batch.push_str(&format!(
-                "INSERT INTO sync_anchors VALUES({}, {}, {});\n",
+            rows.push(format!(
+                "({}, {}, {})",
                 q(&dev.device_id),
                 seq,
                 mcu_us
             ));
         }
     }
+    push_insert_rows(&mut batch, "sync_anchors", &rows);
+
+    rows.clear();
     for f in meta.list_protocol_frames(None)? {
-        batch.push_str(&format!(
-            "INSERT INTO protocol_frames VALUES({}, {}, {}, {}, {}, {}, {});\n",
+        rows.push(format!(
+            "({}, {}, {}, {}, {}, {}, {})",
             f.id,
             q(&f.device_id),
             q(&f.protocol),
@@ -306,6 +349,8 @@ fn create_metadata_tables(conn: &Connection, meta: &MetaDb) -> Result<(), BenchE
             q(&f.flags_json)
         ));
     }
+    push_insert_rows(&mut batch, "protocol_frames", &rows);
+
     conn.execute_batch(&batch)
         .map_err(|e| sql_err("metadata injection", e))
 }

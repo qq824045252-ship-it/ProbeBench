@@ -784,7 +784,7 @@ fn stress_200k_samples_daemon_realtime_path() {
 }
 
 #[test]
-fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
+fn hw_sync_fits_rtt_anchors_and_remaps_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();
     let toml = format!(
@@ -827,7 +827,7 @@ fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
         vcd.push_str(&format!("#{}\n1\"\n#{}\n0\"\n", rise, rise + width_samples));
     }
     vcd.push_str("#1700000\n1!\n#1800000\n0!\n");
-    let vcd_path = dir.path().join("ch7.vcd");
+    let vcd_path = dir.path().join("hw_sync.vcd");
     std::fs::write(&vcd_path, vcd).unwrap();
 
     let res = rt
@@ -841,7 +841,7 @@ fn ch7_sync_fits_rtt_anchors_and_remaps_timeline() {
                 "channels": "D0=TXD,D7=SYNC"
             }),
         )
-        .expect("import vcd with ch7 sync");
+        .expect("import vcd with hw sync");
     let sync = &res["sync"];
     assert_eq!(sync["mode"], json!("sync_hw"), "{res}");
     let matched = sync["matched_anchors"].as_u64().unwrap();

@@ -21,7 +21,7 @@ pub struct LogicPulse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode")]
 pub enum SyncAlignmentResult {
-    #[serde(rename = "sync_hw", alias = "ch7_hw")]
+    #[serde(rename = "sync_hw")]
     Synced {
         offset_us: f64,
         time_scale_us_per_sample: f64,
@@ -99,7 +99,7 @@ pub fn parse_rtt_sync_lines(lines: &[String]) -> Vec<RttSyncAnchor> {
 /// Filters glitches `< 2 us` and stuck-high `> 80 us`. Pulses `>= 12 us` are
 /// wide (`seq % 4 == 0`, nominally 20 us); shorter valid pulses are narrow
 /// (nominally 5 us).
-pub fn extract_ch7_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<LogicPulse> {
+pub fn extract_sync_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<LogicPulse> {
     if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
         return Vec::new();
     }
@@ -132,7 +132,7 @@ pub fn extract_ch7_pulses(edges: &[(u64, bool)], sample_rate_hz: f64) -> Vec<Log
 /// forward with a tolerance window based on nominal sample rate and crystal
 /// tolerance, fits `mcu_us = offset_us + scale * sample_idx` by ordinary least
 /// squares, and accepts only when the max residual is `< 1 us`.
-pub fn align_ch7_with_rtt(
+pub fn align_sync_with_rtt(
     pulses: &[LogicPulse],
     anchors: &[RttSyncAnchor],
     nominal_sample_rate_hz: f64,
@@ -141,7 +141,7 @@ pub fn align_ch7_with_rtt(
         return SyncAlignmentResult::FallbackAsof {
             reason_code: "NO_SYNC_PULSE".into(),
             suggested_action:
-                "将 MCU SYNC GPIO (PA2) 飞线接至逻辑分析仪的 SYNC 通道（命名为 SYNC，或用 D7/CH7）并共地，以启用 <1us 硬件对齐".into(),
+                "将 MCU SYNC GPIO (PA2) 飞线接至逻辑分析仪的 SYNC 通道（命名为 SYNC，或用 D7）并共地，以启用 <1us 硬件对齐".into(),
             detail: "SYNC 通道未检测到有效同步脉冲，已降级为 Stage 2 ASOF JOIN (<200ms)".into(),
         };
     }
@@ -312,7 +312,7 @@ pub fn extract_pulses_from_transitions(
             prev = Some(high);
         }
     }
-    extract_ch7_pulses(&edges, nominal_sample_rate_hz)
+    extract_sync_pulses(&edges, nominal_sample_rate_hz)
 }
 
 #[cfg(test)]
@@ -346,7 +346,7 @@ mod tests {
             (2000, true),
             (2120, false), // 5us narrow
         ];
-        let pulses = extract_ch7_pulses(&edges, fs);
+        let pulses = extract_sync_pulses(&edges, fs);
         assert_eq!(pulses.len(), 3, "{pulses:?}");
         assert_eq!(pulses[0].rise_sample, 100);
         assert!((pulses[0].width_us - 2.0).abs() < 0.01);
@@ -383,7 +383,7 @@ mod tests {
                 is_wide: a.seq % 4 == 0,
             });
         }
-        let res = align_ch7_with_rtt(&pulses, &anchors, fs);
+        let res = align_sync_with_rtt(&pulses, &anchors, fs);
         match &res {
             SyncAlignmentResult::Synced {
                 offset_us: off,
@@ -426,7 +426,7 @@ mod tests {
             p.is_wide = true;
         }
         let _ = pulses;
-        let res = align_ch7_with_rtt(&bad, &anchors, fs);
+        let res = align_sync_with_rtt(&bad, &anchors, fs);
         match res {
             SyncAlignmentResult::FallbackAsof { reason_code, .. } => {
                 assert_eq!(reason_code, "SYNC_PHASE_MISMATCH");
@@ -438,12 +438,12 @@ mod tests {
     #[test]
     fn fallback_reasons_for_missing_or_insufficient_anchors() {
         let fs = 1_000_000.0;
-        let r1 = align_ch7_with_rtt(&[], &[], fs);
+        let r1 = align_sync_with_rtt(&[], &[], fs);
         assert!(matches!(
             r1,
             SyncAlignmentResult::FallbackAsof { ref reason_code, .. } if reason_code == "NO_SYNC_PULSE"
         ));
-        let r2 = align_ch7_with_rtt(
+        let r2 = align_sync_with_rtt(
             &[LogicPulse { rise_sample: 1, width_us: 5.0, is_wide: false }],
             &[],
             fs,
@@ -530,7 +530,7 @@ mod tests {
                 is_wide: width_us >= 12.0,
             })
             .collect();
-        let res = align_ch7_with_rtt(&pulses, &anchors, 1_000_000.0);
+        let res = align_sync_with_rtt(&pulses, &anchors, 1_000_000.0);
         match &res {
             SyncAlignmentResult::Synced {
                 offset_us,

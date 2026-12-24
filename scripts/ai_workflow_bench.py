@@ -196,7 +196,7 @@ def run_once(
     else:
         sync = cap.get("sync") or {}
         mode = sync.get("mode") if isinstance(sync, dict) else None
-        if mode not in ("sync_hw", "ch7_hw"):
+        if mode != "sync_hw":
             errors.append(f"capture_logic not synchronized: {sync}")
 
     # 3. SQL diagnostics across the merged storage/action views.

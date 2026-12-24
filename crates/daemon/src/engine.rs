@@ -1228,7 +1228,7 @@ impl WorkspaceRuntime {
         })
     }
 
-    fn try_ch7_sync(
+    fn try_hw_sync(
         &self,
         import: &storage::DigitalImport,
         sample_rate_hz: f64,
@@ -1241,7 +1241,7 @@ impl WorkspaceRuntime {
             .iter()
             .find(|(_, n)| {
                 let u = n.to_ascii_uppercase();
-                u.contains("SYNC") || u == "CH7" || u == "D7"
+                u.contains("SYNC") || u == "D7"
             })
             .map(|(b, _)| *b)
             .or_else(|| import.signals.iter().find(|(b, _)| *b == 7).map(|(b, _)| *b))
@@ -1249,7 +1249,7 @@ impl WorkspaceRuntime {
             return Some(SyncAlignmentResult::FallbackAsof {
                 reason_code: "NO_SYNC_PULSE".into(),
                 suggested_action:
-                    "在 [logic_capture] channels 中将同步通道命名为 SYNC（或用 D7/CH7）并共地".into(),
+                    "在 [logic_capture] channels 中将同步通道命名为 SYNC（或用 D7）并共地".into(),
                 detail: "抓包通道中未找到 SYNC 通道，已降级为 Stage 2 ASOF JOIN".into(),
             });
         };
@@ -1260,7 +1260,7 @@ impl WorkspaceRuntime {
             .collect();
         let pulses = sync_align::extract_pulses_from_transitions(&raw, sync_bit, sample_rate_hz);
         let anchors = self.ring.lock().unwrap().sync_anchors();
-        Some(sync_align::align_ch7_with_rtt(&pulses, &anchors, sample_rate_hz))
+        Some(sync_align::align_sync_with_rtt(&pulses, &anchors, sample_rate_hz))
     }
 
     fn ingest_digital_import_with_sync(
@@ -1286,7 +1286,7 @@ impl WorkspaceRuntime {
         let mut synced_import: Option<storage::DigitalImport> = None;
 
         if let Some(fs) = sample_rate_hz {
-            if let Some(result) = self.try_ch7_sync(import, fs) {
+            if let Some(result) = self.try_hw_sync(import, fs) {
                 let status = SyncStatus::from_result(&result);
                 self.sync_status
                     .lock()
@@ -2450,7 +2450,7 @@ impl WorkspaceRuntime {
             let duration_ms = lc.duration_ms.unwrap_or_else(|| match action {
                 "tx" | "repl_exec" => 700,
                 // A reset restarts the MCU; give the firmware time to boot and
-                // emit at least two CH7 sync anchors before closing the capture.
+                // emit at least two PA2 SYNC anchors before closing the capture.
                 "reset" => 3000,
                 "flash" => 5000,
                 _ => 700,

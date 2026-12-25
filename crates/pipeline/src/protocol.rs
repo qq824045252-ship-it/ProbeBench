@@ -338,7 +338,12 @@ pub fn decode_uart(transitions: &[(i64, u64)], bits: &HashMap<String, u8>) -> Ve
                     bytes: vec![byte],
                     flags: Vec::new(),
                 });
-                next_allowed = start_ts + (10.0 * bit_ns).round() as i64;
+                // A new start bit may arrive right after the stop-bit sample
+                // point (back-to-back bytes). Using 10.0 * nominal bit time here
+                // drops the next start edge whenever the transmitter clock runs
+                // slightly fast (e.g. STM32H743 UART at ~115385 baud), which
+                // desyncs the whole stream.
+                next_allowed = start_ts + (9.5 * bit_ns).round() as i64;
             }
         }
     }
@@ -539,6 +544,43 @@ mod tests {
         let frames = decode_uart(&wave, &bits(&[("TX", 0)]));
         let decoded: Vec<u8> = frames.iter().flat_map(|f| f.bytes.clone()).collect();
         assert_eq!(decoded, vec![0x41], "{frames:?} bit_ns={bit_ns}");
+        assert!(frames[0].summary.contains("baud=115200"), "{}", frames[0].summary);
+    }
+
+    #[test]
+    fn uart_decodes_back_to_back_bytes_with_fast_tx_clock() {
+        // Real STM32H743 UART4 runs slightly fast (~115385 baud, 8667 ns/bit)
+        // while the estimator picks the nominal 115200 standard rate. Start
+        // edges of back-to-back bytes arrive ~139 ns before 10.0 * nominal
+        // bit_ns, so a 10-bit inter-frame guard skipped every other byte and
+        // garbled the stream.
+        let fast_baud = 115_385u64;
+        let bit_ns = (1_000_000_000.0 / fast_baud as f64).round() as i64;
+        let payload = b"-5,0,6\r\n@SYNC seq=7";
+        let mut wave = vec![(0i64, 1u64)];
+        let mut t = 0i64;
+        for &byte in payload {
+            // Start bit (low); the line was high after the previous stop bit.
+            let mut level = false;
+            wave.push((t, 0));
+            t += bit_ns;
+            for b in 0..8 {
+                let bit = (byte >> b) & 1 == 1;
+                if bit != level {
+                    level = bit;
+                    wave.push((t, u64::from(level)));
+                }
+                t += bit_ns;
+            }
+            // Stop bit (high).
+            if !level {
+                wave.push((t, 1));
+            }
+            t += bit_ns;
+        }
+        let frames = decode_uart(&wave, &bits(&[("UART_TX", 0)]));
+        let decoded: Vec<u8> = frames.iter().flat_map(|f| f.bytes.clone()).collect();
+        assert_eq!(decoded, payload.to_vec(), "{frames:?}");
         assert!(frames[0].summary.contains("baud=115200"), "{}", frames[0].summary);
     }
 

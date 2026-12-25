@@ -11,7 +11,6 @@ pub mod core;
 pub mod doctor;
 pub mod engine;
 pub mod ipc;
-pub mod mcp;
 pub mod rpc;
 
 /// Pluggable external CLI backend for logic analyzer capture & decoding (zero C FFI).

@@ -1,11 +1,9 @@
 use core_model::ActualState;
 use daemon::core::DaemonCore;
 use daemon::engine::WorkspaceRuntime;
-use daemon::mcp;
 use daemon::rpc::SpectrumParams;
 use pipeline::JUSTFLOAT_TAIL;
 use serde_json::{json, Value};
-use std::io::Cursor;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -194,7 +192,7 @@ fn jittery_justfloat_spectrum_warns_and_suppresses_fake_peaks() {
 }
 
 #[test]
-fn spectrum_mcp_observe_hints_and_filter_comparison() {
+fn spectrum_rpc_observe_hints_and_filter_comparison() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();
     let toml = format!(
@@ -224,47 +222,20 @@ fn spectrum_mcp_observe_hints_and_filter_comparison() {
     let q = rt.sampling_quality("dev.uart").unwrap();
     println!("csv quality: {q:?}");
 
-    // MCP bench_spectrum with filter comparison.
-    let input = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    // IPC `spectrum` RPC with filter comparison (same path as `emb spectrum`).
+    let resp = core.handle(daemon::rpc::RpcEnvelope::new(
+        "spectrum",
+        Some(ws_path.to_string_lossy().into_owned()),
         json!({
-            "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{
-                "name":"bench_spectrum",
-                "arguments":{
-                    "endpoint_id":"dev.uart",
-                    "channel_id":"ch0",
-                    "window_sec":10.0,
-                    "top_n":5,
-                    "filter":{"kind":"lowpass","cutoff_hz":80.0,"q":0.707}
-                }
-            }
+            "endpoint_id": "dev.uart",
+            "channel_id": "ch0",
+            "window_sec": 10.0,
+            "top_n": 5,
+            "filter": {"kind": "lowpass", "cutoff_hz": 80.0, "q": 0.707}
         }),
-    ]
-    .iter()
-    .map(|v| v.to_string())
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-    let mut out = Vec::new();
-    mcp::serve_stdio(
-        Cursor::new(input.into_bytes()),
-        &mut out,
-        core.clone(),
-        Some(ws_path.clone()),
-        vec![],
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let responses: Vec<Value> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let result = &responses[1]["result"];
-    assert_eq!(result["isError"], json!(false), "{result}");
-    let report = &result["structuredContent"];
+    ));
+    assert!(resp.ok, "{:?}", resp.error);
+    let report = resp.result.unwrap();
     assert!(report["quality"].is_object());
     assert!(report["sample_count"].as_u64().unwrap() >= 150);
     assert_eq!(report["filtered"]["filter"]["kind"], json!("lowpass"));
@@ -511,7 +482,7 @@ channels = 1
             .offline_hint
             .as_deref()
             .unwrap_or("")
-            .contains("bench_spectrum"),
+            .contains("emb spectrum"),
         "{summary:?}"
     );
     let hist = summary.history.as_ref().expect("history hint");

@@ -120,8 +120,8 @@ pub struct SessionRow {
     pub workspace_path: String,
 }
 
-/// Compact storage counters surfaced by `bench_observe` after a daemon restart
-/// (the RAM ring is empty, but history is still queryable via `bench_sql`).
+/// Compact storage counters surfaced by `emb observe` after a daemon restart
+/// (the RAM ring is empty, but history is still queryable via `emb sql`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStats {
     pub samples: u64,

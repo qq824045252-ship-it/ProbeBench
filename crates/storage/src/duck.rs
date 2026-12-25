@@ -1,4 +1,4 @@
-//! Read-only DuckDB query surface (`bench_sql` / `emb sql`) with in-memory
+//! Read-only DuckDB query surface (`emb sql`) with in-memory
 //! metadata injection and Parquet views.
 
 use crate::meta::MetaDb;
@@ -94,7 +94,7 @@ fn validate_read_only_sql(sql: &str) -> Result<String, BenchError> {
     if stripped.contains(';') {
         return Err(BenchError::new(
             ErrorCode::ProbeBusy,
-            "multiple SQL statements are not allowed in bench_sql",
+            "multiple SQL statements are not allowed in emb sql",
             "Send one read-only SELECT/WITH query per call.",
         ));
     }
@@ -107,7 +107,7 @@ fn validate_read_only_sql(sql: &str) -> Result<String, BenchError> {
         return Err(BenchError::new(
             ErrorCode::ProbeBusy,
             format!("only read-only queries are allowed (got `{first}`)"),
-            "Use SELECT or WITH; bench_sql never mutates storage.",
+            "Use SELECT or WITH; emb sql never mutates storage.",
         ));
     }
     // No broad keyword blacklist: column/alias names like `update` are valid
@@ -180,7 +180,7 @@ CREATE TABLE sync_anchors(device_id VARCHAR, seq INTEGER, mcu_us BIGINT, host_ts
 
 fn create_metadata_tables(conn: &mut Connection, meta: &MetaDb) -> Result<(), BenchError> {
     // Read the SQLite snapshot once, then bulk-load DuckDB with the appender.
-    // Building/parsing a giant INSERT batch was the dominant bench_sql cost
+    // Building/parsing a giant INSERT batch was the dominant emb sql cost
     // once sessions accumulated thousands of frames/anchors.
     let sessions = meta.list_sessions()?;
     let devices = meta.list_devices()?;
@@ -560,7 +560,7 @@ fn create_parquet_views(
 }
 
 /// Reusable in-memory DuckDB snapshot. Rebuilding metadata tables and Parquet
-/// views on every `bench_sql` call dominated latency once the session had
+/// views on every `emb sql` call dominated latency once the session had
 /// thousands of frames/anchors; the snapshot is reused until the metadata
 /// fingerprint changes (new segment, frame, anchor, action, ...).
 #[derive(Default)]

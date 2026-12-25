@@ -2,11 +2,9 @@ use core_model::{ActualState, AdminIntent, ErrorCode, OBSERVE_MAX_BYTES};
 use daemon::core::DaemonCore;
 use daemon::engine::WorkspaceRuntime;
 use daemon::ipc::{send_request, spawn_server};
-use daemon::mcp;
 use daemon::rpc::{ActParams, GrantSpec, RpcEnvelope};
 use pipeline::JUSTFLOAT_TAIL;
 use serde_json::{json, Value};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -698,7 +696,7 @@ fn control_actions_apply_config_update_note_and_annotations() {
         .iter()
         .any(|a| a.contains("ANNOTATION: spike window")));
 
-    // bench_act with ref_annotation_id marks it processed.
+    // act with ref_annotation_id marks it processed.
     let res = rt
         .act(ActParams {
             device_id: "dev".into(),
@@ -950,6 +948,28 @@ fn cli_end_to_end_and_workspace_not_found_gate() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(report["checks"].is_array());
 
+    // `emb <subcmd> --help` and `emb ctl <action> --help` print usage and exit 0
+    // without touching the daemon or requiring a workspace.
+    for args in [
+        vec!["observe", "--help"],
+        vec!["act", "--help"],
+        vec!["sql", "--help"],
+        vec!["spectrum", "--help"],
+        vec!["export", "--help"],
+        vec!["ctl", "capture-logic", "--help"],
+        vec!["ctl", "--help"],
+    ] {
+        let out = run_emb(&args, other_dir.path(), &socket);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("Usage:"), "{args:?}: {text}");
+        assert!(text.contains("emb observe"), "{args:?}: {text}");
+    }
+
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -991,149 +1011,39 @@ fn ipc_socket_server_roundtrip() {
 }
 
 #[test]
-fn mcp_stdio_tools_resources_instructions_and_grants() {
-    let dir = tempfile::tempdir().unwrap();
-    let pty = PtyPair::new().unwrap();
-    let toml = format!(
-        "{}{}",
-        recording_header(),
-        uart_device_toml("dev", "MCP MCU", "mcp note", &pty.slave_path_string())
-    );
-    let ws = write_workspace(dir.path(), &toml);
-    let core = DaemonCore::new();
-    let ws_path = core
-        .resolve_workspace(Some(ws.to_string_lossy().as_ref()))
-        .unwrap();
-    let rt = core.get_or_open_runtime(&ws_path).unwrap();
-    wait_connected(&rt, &["dev.uart"]);
-
-    let input = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bench_observe","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bench_act","arguments":{"device_id":"dev","action":"tx","payload":"hi"}}}),
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bench_control","arguments":{"action":"scan"}}}),
-        json!({"jsonrpc":"2.0","id":6,"method":"resources/list"}),
-        json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"embeddedbench://live-context"}}),
-        json!({"jsonrpc":"2.0","id":8,"method":"no/such_method"}),
-    ]
-    .iter()
-    .map(|v| v.to_string())
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-
-    let mut out = Vec::new();
-    mcp::serve_stdio(
-        Cursor::new(input.into_bytes()),
-        &mut out,
-        core.clone(),
-        Some(ws_path.clone()),
-        vec![],
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let responses: Vec<Value> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(responses.len(), 8, "notification must not produce a response");
-    assert_eq!(responses[0]["id"], json!(1));
-    let instructions = responses[0]["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("bench_observe"));
-    assert!(instructions.len() <= 1536, "instructions {} bytes", instructions.len());
-    assert_eq!(responses[0]["result"]["serverInfo"]["name"], json!("embeddedbench"));
-
-    let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        vec![
-            "bench_observe",
-            "bench_act",
-            "bench_spectrum",
-            "bench_sql",
-            "bench_control"
-        ]
-    );
-    assert!(tools[0]["inputSchema"]["properties"]["focus"].is_object());
-
-    // Zero-arg bench_observe returns an ObserveSummary under budget.
-    assert_eq!(responses[2]["result"]["isError"], json!(false));
-    let observe_text = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
-    let observe: Value = serde_json::from_str(observe_text).unwrap();
-    assert!(observe["devices"].is_array());
-    assert!(observe_text.len() <= OBSERVE_MAX_BYTES, "{} bytes", observe_text.len());
-    assert!(responses[2]["result"]["structuredContent"]["devices"].is_array());
-
-    // bench_act without grant returns structured GRANT_REQUIRED tool error.
-    assert_eq!(responses[3]["result"]["isError"], json!(true));
-    let err_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
-    let err: Value = serde_json::from_str(err_text).unwrap();
-    assert_eq!(err["code"], json!("GRANT_REQUIRED"));
-
-    // bench_control scan works.
-    assert_eq!(responses[4]["result"]["isError"], json!(false));
-    let scan_text = responses[4]["result"]["content"][0]["text"].as_str().unwrap();
-    let scan: Value = serde_json::from_str(scan_text).unwrap();
-    assert!(scan["devices"].is_array());
-
-    // resources list/read.
-    assert_eq!(
-        responses[5]["result"]["resources"][0]["uri"],
-        json!("embeddedbench://live-context")
-    );
-    let live = responses[6]["result"]["contents"][0]["text"].as_str().unwrap();
-    assert!(live.contains("devices"));
-    assert_eq!(responses[7]["error"]["code"], json!(-32601));
-
-    // With a session grant, bench_act succeeds and returns before/after.
-    let input2 = json!({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "tools/call",
-        "params": {
-            "name": "bench_act",
-            "arguments": {"device_id": "dev", "action": "tx", "payload": "hi"}
-        }
-    })
-    .to_string()
-        + "\n";
-    let mut out2 = Vec::new();
-    mcp::serve_stdio(
-        Cursor::new(input2.into_bytes()),
-        &mut out2,
-        core.clone(),
-        Some(ws_path.clone()),
-        vec![GrantSpec {
-            kind: "tx".into(),
-            device_id: "dev".into(),
-        }],
-    )
-    .unwrap();
-    let resp: Value = serde_json::from_slice(&out2).unwrap();
-    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
-    let act_text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    let act: Value = serde_json::from_str(act_text).unwrap();
-    assert!(act["before"].is_object() && act["after"].is_object());
-    assert_eq!(act["after"]["bytes_sent"], json!(2));
-
-    core.shutdown_all();
-}
-
-#[test]
 fn docs_and_instructions_contracts() {
     let agents = include_str!("../../../AGENTS.md");
     assert!(agents.contains("emb observe"));
     assert!(agents.contains("sampling_quality"));
     assert!(agents.contains("--grant-tx"));
     assert!(agents.contains("WORKSPACE_NOT_FOUND"));
-    let instructions = mcp::SERVER_INSTRUCTIONS;
-    assert!(instructions.len() <= 1536, "instructions {} bytes", instructions.len());
-    assert!(instructions.contains("bench_observe"));
-    assert!(instructions.contains("GRANT_REQUIRED"));
+    let skill = include_str!("../../../skills/probebench/SKILL.md");
+    assert!(skill.len() <= 4096, "skill {} bytes", skill.len());
+    for needle in [
+        "emb observe",
+        "devices[].ports",
+        "dropped_frames",
+        "offline_hint",
+        "v_channel_stats",
+        "v_frame_pins",
+        "v_recent_anomalies",
+        "v_diag_summary",
+        "emb spectrum",
+        "quality.warnings",
+        "emb export",
+        "emb ctl",
+        "capture-logic",
+        "pause",
+        "resume",
+        "emb act",
+        "--grant-tx",
+        "GRANT_REQUIRED",
+        "PAUSED_BY_HUMAN",
+        "LOCKED_BY_HUMAN",
+        "WORKSPACE_NOT_FOUND",
+    ] {
+        assert!(skill.contains(needle), "SKILL.md missing `{needle}`");
+    }
 
     let report = daemon::doctor::run_doctor(None);
     let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();

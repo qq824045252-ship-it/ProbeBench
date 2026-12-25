@@ -55,7 +55,7 @@ impl AuthGuard {
             return Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("device `{device_id}` is released to an external tool"),
-                "Do not retry while released; call `bench_act(reattach)` after the external IDE finishes.",
+                "Do not retry while released; call `emb act --action reattach` after the external IDE finishes.",
             ));
         }
         if self.grants.contains(&(device_id.to_string(), required))

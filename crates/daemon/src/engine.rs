@@ -838,7 +838,7 @@ fn invalid_param(detail: &str) -> BenchError {
     BenchError::new(
         ErrorCode::ProbeBusy,
         detail,
-        "Check the primitive JSON schema under schemas/tools/ and retry.",
+        "Run `emb --help` to check command parameters and retry.",
     )
 }
 
@@ -854,7 +854,7 @@ fn endpoint_signatures(cfg: &WorkspaceConfig) -> HashMap<String, String> {
     out
 }
 
-/// Scan USB serial devices into the JSON shape returned by `bench_control(scan)`.
+/// Scan USB serial devices into the JSON shape returned by `emb ctl scan`.
 pub fn scan_devices_json(roots: &DiscoveryRoots) -> Value {
     let devices = discover_devices(roots);
     json!({
@@ -2308,7 +2308,7 @@ impl WorkspaceRuntime {
         // History hint: the `.spt` package persists frames/anchors/actions
         // across daemon restarts while the RAM ring starts empty. Always report
         // the persisted totals (cheap SQLite counts) and flag when the live
-        // ring has nothing yet, so the AI knows to query `bench_sql` instead of
+        // ring has nothing yet, so the AI knows to query `emb sql` instead of
         // assuming the session is new.
         // Only live ring *data* counts: transient port-state anomalies (e.g. a
         // port still Offline right after open) must not hide an empty ring.
@@ -2334,7 +2334,7 @@ impl WorkspaceRuntime {
                 ring_empty,
             });
         let offline_hint = if offline_with_history {
-            Some("hardware offline; .spt history: bench_sql / bench_spectrum / export".into())
+            Some("hardware offline; .spt history: emb sql / emb spectrum / emb export".into())
         } else {
             None
         };
@@ -2592,7 +2592,7 @@ impl WorkspaceRuntime {
             }
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
-                format!("unknown bench_act action `{other}`"),
+                format!("unknown act action `{other}`"),
                 "Use one of: tx, repl_exec, flash, reset, release_probe, reattach.",
             )),
         }
@@ -3113,7 +3113,7 @@ impl WorkspaceRuntime {
             "resume" => self.control_set_intent(device_id, &params, "resume", AdminIntent::Auto),
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
-                format!("unknown bench_control action `{other}`"),
+                format!("unknown ctl action `{other}`"),
                 "Use one of: scan, apply_config, import_vcd, import_csv, capture_logic, export, update_note, add_annotation, lock, unlock, pause, resume.",
             )),
         }
@@ -3192,7 +3192,7 @@ impl WorkspaceRuntime {
     }
 
     /// Stream `samples` | `events` | `frames` to CSV / JSONL. Bypasses the
-    /// `bench_sql` 64 KB response cap by writing directly to a file.
+    /// `emb sql` 64 KB response cap by writing directly to a file.
     pub fn control_export(&self, params: &Value) -> Result<Value, BenchError> {
         let table = params
             .get("table")

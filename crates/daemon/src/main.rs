@@ -1,15 +1,11 @@
 use daemon::core::DaemonCore;
 use daemon::ipc::{default_socket_path, spawn_server};
-use daemon::mcp;
-use daemon::rpc::GrantSpec;
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut socket: Option<PathBuf> = None;
     let mut workspace: Option<PathBuf> = None;
-    let mut mcp_mode = false;
-    let mut grants: Vec<GrantSpec> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].clone();
@@ -42,27 +38,6 @@ fn main() {
                 });
                 workspace = Some(PathBuf::from(v));
             }
-            "--mcp" => mcp_mode = true,
-            "--grant-tx" => {
-                let v = take(&mut i).unwrap_or_else(|| {
-                    eprintln!("--grant-tx requires a device id");
-                    std::process::exit(2);
-                });
-                grants.push(GrantSpec {
-                    kind: "tx".into(),
-                    device_id: v,
-                });
-            }
-            "--grant-flash" => {
-                let v = take(&mut i).unwrap_or_else(|| {
-                    eprintln!("--grant-flash requires a device id");
-                    std::process::exit(2);
-                });
-                grants.push(GrantSpec {
-                    kind: "flash".into(),
-                    device_id: v,
-                });
-            }
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -77,32 +52,6 @@ fn main() {
             }
         }
         i += 1;
-    }
-
-    if mcp_mode {
-        let core = DaemonCore::new();
-        let ws = match workspace {
-            Some(p) => {
-                let p = daemon::config::normalize_workspace_path(&p);
-                match core.resolve_workspace(Some(p.to_string_lossy().as_ref())) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        eprintln!("{}", serde_json::to_string(&e).unwrap_or_default());
-                        std::process::exit(2);
-                    }
-                }
-            }
-            None => daemon::resolve_workspace_path(
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            )
-            .ok(),
-        };
-        let dispatcher: std::sync::Arc<dyn mcp::RpcDispatch> = core;
-        if let Err(e) = mcp::serve_stdio_process(dispatcher, ws, grants) {
-            eprintln!("mcp error: {e}");
-            std::process::exit(1);
-        }
-        return;
     }
 
     let core = DaemonCore::new();
@@ -139,7 +88,6 @@ fn print_help() {
          \n\
          Usage:\n\
          \x20 embd [--socket PATH] [--workspace PATH]\n\
-         \x20 embd --mcp [--workspace PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
          \n\
          IPC listens on a local Unix domain socket only (mode 0600); $EMB_SOCKET overrides the path."
     );

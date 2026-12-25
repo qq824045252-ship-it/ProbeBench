@@ -1,4 +1,4 @@
-//! JSON IPC / MCP shared request-response types.
+//! JSON IPC request-response types shared by `embd` and the `emb` CLI.
 
 use core_model::BenchError;
 use serde::{Deserialize, Serialize};

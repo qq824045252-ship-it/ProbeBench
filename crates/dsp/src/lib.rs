@@ -270,7 +270,7 @@ fn find_peaks(core: &CoreSpectrum) -> Vec<HarmonicPeak> {
     peaks
 }
 
-/// Lightweight dominant-peak helper for `bench_observe` spectral hints.
+/// Lightweight dominant-peak helper for `emb observe` spectral hints.
 pub fn dominant_peak(samples: &[f32], fs_hz: f64) -> Option<HarmonicPeak> {
     let core = compute_spectrum(samples, fs_hz)?;
     find_peaks(&core).into_iter().next()

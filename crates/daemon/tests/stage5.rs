@@ -1,10 +1,8 @@
 use core_model::{ActualState, OBSERVE_MAX_BYTES};
 use daemon::core::DaemonCore;
 use daemon::engine::WorkspaceRuntime;
-use daemon::mcp;
-use daemon::rpc::{ActParams, GrantSpec};
+use daemon::rpc::{ActParams, GrantSpec, RpcEnvelope};
 use serde_json::{json, Value};
-use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -557,7 +555,7 @@ fn control_import_vcd_csv_and_duckdb_alignment() {
 }
 
 #[test]
-fn mcp_live_context_includes_edges_actions_and_protocol_frames() {
+fn live_context_rpc_includes_edges_actions_and_protocol_frames() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();
     let toml = format!(
@@ -596,35 +594,13 @@ fn mcp_live_context_includes_edges_actions_and_protocol_frames() {
     })
     .unwrap();
 
-    let input = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"embeddedbench://live-context"}}),
-    ]
-    .iter()
-    .map(|v| v.to_string())
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-    let mut out = Vec::new();
-    mcp::serve_stdio(
-        Cursor::new(input.into_bytes()),
-        &mut out,
-        core.clone(),
-        Some(ws_path.clone()),
-        vec![],
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let responses: Vec<Value> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let live_text = responses[1]["result"]["contents"][0]["text"]
-        .as_str()
-        .unwrap();
-    let live: Value = serde_json::from_str(live_text).unwrap();
+    let resp = core.handle(RpcEnvelope::new(
+        "live_context",
+        Some(ws_path.to_string_lossy().into_owned()),
+        json!({}),
+    ));
+    assert!(resp.ok, "{:?}", resp.error);
+    let live = resp.result.unwrap();
     assert!(live["observe"]["devices"].is_array(), "{live}");
     assert!(live.get("spectral_hints").is_some());
     assert!(live.get("digital_edges").is_some());
@@ -1166,58 +1142,6 @@ fn observe_reports_history_hint_after_restart_and_watch_status() {
 }
 
 #[test]
-fn mcp_ignores_self_granted_tool_arguments() {
-    let dir = tempfile::tempdir().unwrap();
-    let pty = PtyPair::new().unwrap();
-    let toml = format!(
-        "{}{}",
-        recording_header(),
-        uart_device_toml("dev", &pty.slave_path_string())
-    );
-    let ws = dir.path().join("workspace.toml");
-    std::fs::write(&ws, toml).unwrap();
-    let core = DaemonCore::new();
-    let ws_path = core
-        .resolve_workspace(Some(ws.to_string_lossy().as_ref()))
-        .unwrap();
-    let rt = core.get_or_open_runtime(&ws_path).unwrap();
-    wait_connected(&rt, &["dev.uart"]);
-
-    // No session grant: a model-supplied `grants` array must NOT authorize tx.
-    let input = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "bench_act",
-            "arguments": {
-                "device_id": "dev",
-                "action": "tx",
-                "payload": "self-grant\n",
-                "grants": [{"kind": "tx", "device_id": "dev"}]
-            }
-        }
-    })
-    .to_string()
-        + "\n";
-    let mut out = Vec::new();
-    mcp::serve_stdio(
-        Cursor::new(input.into_bytes()),
-        &mut out,
-        core.clone(),
-        Some(ws_path.clone()),
-        vec![],
-    )
-    .unwrap();
-    let resp: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
-    let err: Value =
-        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(err["code"], json!("GRANT_REQUIRED"), "{err}");
-    rt.shutdown();
-}
-
-#[test]
 fn observe_sync_health_reports_reason_code_on_degraded_align() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();
@@ -1301,120 +1225,6 @@ fn sync_anchors_persist_across_restart_for_offline_align() {
     assert_eq!(res["sync"]["mode"], json!("sync_hw"), "{res}");
     assert!(res["sync"]["residual_us"].as_f64().unwrap() < 1.0, "{res}");
     rt2.shutdown();
-}
-
-#[test]
-fn mcp_proxies_to_running_daemon_and_sees_shared_state() {
-    use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
-    let pty = PtyPair::new().unwrap();
-    let toml = format!(
-        "{}{}",
-        recording_header(),
-        uart_device_toml("dev", &pty.slave_path_string())
-    );
-    let ws = dir.path().join("workspace.toml");
-    std::fs::write(&ws, toml).unwrap();
-    let socket = dir.path().join("embd.sock");
-
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_embd"))
-        .args([
-            "--socket",
-            socket.to_str().unwrap(),
-            "--workspace",
-            ws.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert!(wait_until(Duration::from_secs(3), || socket.exists()));
-
-    // Perform a write via the daemon CLI so the shared action_log has a row.
-    let out = run_emb(
-        &[
-            "act",
-            "--device-id",
-            "dev",
-            "--action",
-            "tx",
-            "--payload",
-            "from-cli\n",
-            "--grant-tx=dev",
-            "--workspace",
-            ws.to_str().unwrap(),
-        ],
-        dir.path(),
-        &socket,
-    );
-    assert!(
-        out.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // MCP started while daemon runs must proxy to it (not open devices again).
-    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_emb"))
-        .args([
-            "mcp",
-            "--workspace",
-            ws.to_str().unwrap(),
-            "--socket",
-            socket.to_str().unwrap(),
-            "--grant-tx=dev",
-        ])
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = mcp_child.stdin.take().unwrap();
-    let requests = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bench_sql","arguments":{"sql":"SELECT act_id, action FROM action_log ORDER BY ts_ns"}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bench_act","arguments":{"device_id":"dev","action":"tx","payload":"from-mcp\n"}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"embeddedbench://live-context"}}),
-    ];
-    for r in &requests {
-        writeln!(stdin, "{r}").unwrap();
-    }
-    stdin.flush().unwrap();
-    drop(stdin);
-    let output = mcp_child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let responses: Vec<Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert!(responses.len() >= 3, "stdout={stdout}");
-    let sql_text = responses[1]["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    let sql: Value = serde_json::from_str(sql_text).unwrap();
-    assert_eq!(
-        sql["row_count"],
-        json!(1),
-        "MCP did not see daemon action_log (not proxying): {sql}"
-    );
-    assert_eq!(sql["rows"][0][0], json!("act-1"), "{sql}");
-    assert_eq!(
-        responses[2]["result"]["isError"],
-        json!(false),
-        "{}",
-        responses[2]["result"]["content"][0]["text"]
-    );
-    let live_text = responses[3]["result"]["contents"][0]["text"]
-        .as_str()
-        .unwrap();
-    let live: Value = serde_json::from_str(live_text).unwrap();
-    assert!(live["action_log"].as_array().unwrap().len() >= 2, "{live}");
-
-    let _ = daemon.kill();
-    let _ = daemon.wait();
 }
 
 #[test]

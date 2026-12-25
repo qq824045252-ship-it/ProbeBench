@@ -1,6 +1,6 @@
 //! Daemon core: workspace routing (strict, never silently falls back), runtime
 //! lifecycle and request dispatch shared by the Unix-socket IPC server and the
-//! stdio MCP server.
+//! `emb` CLI.
 
 use crate::config::normalize_workspace_path;
 use crate::doctor::run_doctor;
@@ -122,7 +122,7 @@ impl DaemonCore {
                     BenchError::new(
                         ErrorCode::ProbeBusy,
                         format!("invalid control params: {e}"),
-                        "Check the bench_control JSON schema.",
+                        "Run `emb --help` to check command parameters.",
                     )
                 })?;
                 if cp.action == "scan"
@@ -142,7 +142,7 @@ impl DaemonCore {
                     BenchError::new(
                         ErrorCode::ProbeBusy,
                         format!("invalid observe params: {e}"),
-                        "Check the bench_observe JSON schema.",
+                        "Run `emb --help` to check command parameters.",
                     )
                 })?;
                 let ws_arg = env.workspace.clone().or(p.workspace.clone());
@@ -162,7 +162,7 @@ impl DaemonCore {
                     BenchError::new(
                         ErrorCode::ProbeBusy,
                         format!("invalid act params: {e}"),
-                        "Check the bench_act JSON schema.",
+                        "Run `emb --help` to check command parameters.",
                     )
                 })?;
                 let ws_arg = env.workspace.clone().or(p.workspace.clone());

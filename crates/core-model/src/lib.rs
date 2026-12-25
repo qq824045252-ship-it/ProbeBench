@@ -6,7 +6,7 @@ pub mod symbols;
 
 pub const OBSERVE_MAX_BYTES: usize = 1536;
 
-/// Frozen ErrorCode enum across Daemon, MCP, CLI, and GPUI.
+/// Frozen ErrorCode enum across Daemon, CLI, and GPUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -254,8 +254,8 @@ pub struct SyncSummary {
     pub reason_code: Option<String>,
 }
 
-/// Compact storage counters for `bench_observe`. After a daemon restart the
-/// RAM ring is empty, but persisted history is still queryable via `bench_sql`;
+/// Compact storage counters for `emb observe`. After a daemon restart the
+/// RAM ring is empty, but persisted history is still queryable via `emb sql`;
 /// this hint tells the AI where to look instead of assuming the session is new.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryHint {
@@ -286,7 +286,7 @@ pub struct LogicWatchSummary {
     pub last_capture_ts_ns: Option<i64>,
 }
 
-/// Frozen `bench_observe` top-level response contract (< 1.5 KB target).
+/// Frozen `emb observe` top-level response contract (< 1.5 KB target).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveSummary {
     pub state_rev: u64,
@@ -548,7 +548,7 @@ mod tests {
                 ring_empty: true,
             }),
             hardware: Some("offline".into()),
-            offline_hint: Some("hardware offline; .spt history: bench_sql / bench_spectrum / export".into()),
+            offline_hint: Some("hardware offline; .spt history: emb sql / emb spectrum / emb export".into()),
             truncated: false,
         };
         s.enforce_budget(OBSERVE_MAX_BYTES);

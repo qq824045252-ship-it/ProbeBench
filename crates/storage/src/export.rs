@@ -1,5 +1,5 @@
 //! Streaming CSV / JSONL export from `.spt` segments and metadata tables.
-//! Bypasses the `bench_sql` 64 KB response cap by writing rows incrementally
+//! Bypasses the `emb sql` 64 KB response cap by writing rows incrementally
 //! to any `Write` sink as Parquet batches are consumed.
 
 use crate::parquet_store::{for_each_event, for_each_sample};

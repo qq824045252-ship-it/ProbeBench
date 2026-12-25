@@ -1,5 +1,4 @@
 use core_model::{BenchError, ErrorCode};
-use daemon::core::DaemonCore;
 use daemon::doctor::{render_human, run_doctor};
 use daemon::ipc::{default_socket_path, send_request};
 use daemon::resolve_workspace_path;
@@ -120,6 +119,15 @@ fn run() -> CliResult {
     }
     let cmd = args[0].as_str();
     let rest = &args[1..];
+    // `emb <subcmd> --help` / `emb ctl <action> --help`: print the usage block
+    // instead of failing on an unknown flag. Only a leading `--help`/`-h` counts,
+    // so flag values like `--payload --help` are untouched.
+    let wants_help = rest.first().is_some_and(|a| a == "--help" || a == "-h")
+        || (cmd == "ctl" && rest.get(1).is_some_and(|a| a == "--help" || a == "-h"));
+    if wants_help {
+        print_help();
+        return Ok(ExitCode::SUCCESS);
+    }
     match cmd {
         "--help" | "-h" | "help" => {
             print_help();
@@ -133,7 +141,6 @@ fn run() -> CliResult {
         "act" => cmd_act(rest),
         "ctl" => cmd_ctl(rest),
         "doctor" => cmd_doctor(rest),
-        "mcp" => cmd_mcp(rest),
         "sql" => cmd_sql(rest),
         "spectrum" => cmd_spectrum(rest),
         "export" => cmd_export(rest),
@@ -746,73 +753,6 @@ fn cmd_doctor(args: &[String]) -> CliResult {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_mcp(args: &[String]) -> CliResult {
-    let mut workspace = None;
-    let mut socket = None;
-    let mut grants = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let (key, inline) = split_flag(&args[i]);
-        match key {
-            "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
-            "--socket" => socket = Some(next_value(args, &mut i, inline)?),
-            "--grant-tx" => {
-                let v = next_value(args, &mut i, inline)?;
-                grants.push(GrantSpec {
-                    kind: "tx".into(),
-                    device_id: v,
-                });
-            }
-            "--grant-flash" => {
-                let v = next_value(args, &mut i, inline)?;
-                grants.push(GrantSpec {
-                    kind: "flash".into(),
-                    device_id: v,
-                });
-            }
-            other => return Err(usage_error(&format!("unknown mcp flag `{other}`"))),
-        }
-        i += 1;
-    }
-    let ws = resolve_cli_workspace(workspace, false)?;
-    let socket_path = socket.map(PathBuf::from).unwrap_or_else(default_socket_path);
-    // Prefer proxying to the running daemon: opening a second in-process
-    // runtime would fight the daemon for the same serial/probe devices.
-    if daemon::mcp::daemon_reachable(&socket_path) {
-        let dispatcher: std::sync::Arc<dyn daemon::mcp::RpcDispatch> =
-            std::sync::Arc::new(daemon::mcp::IpcProxy {
-                socket: socket_path,
-            });
-        daemon::mcp::serve_stdio_process(dispatcher, ws, grants).map_err(|e| {
-            (
-                1,
-                BenchError::new(
-                    ErrorCode::ProbeBusy,
-                    format!("MCP stdio error: {e}"),
-                    "Retry.",
-                ),
-            )
-        })?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let core = DaemonCore::new();
-    if let Some(p) = &ws {
-        let _ = core.resolve_workspace(Some(p.to_string_lossy().as_ref()));
-    }
-    let dispatcher: std::sync::Arc<dyn daemon::mcp::RpcDispatch> = core;
-    daemon::mcp::serve_stdio_process(dispatcher, ws, grants).map_err(|e| {
-        (
-            1,
-            BenchError::new(
-                ErrorCode::ProbeBusy,
-                format!("MCP stdio error: {e}"),
-                "Retry.",
-            ),
-        )
-    })?;
-    Ok(ExitCode::SUCCESS)
-}
-
 fn print_help() {
     println!(
         "EmbeddedBench `emb` CLI (Stage 5)\n\
@@ -837,9 +777,9 @@ fn print_help() {
          \x20                    [--sample-rate-hz F] [--channels D1=UART_TX,D2=SYNC]\n\
          \x20         lock | unlock | pause --device-id D [--port-id P] | resume --device-id D [--port-id P]\n\
          \x20 emb doctor [--json] [--workspace PATH]\n\
-         \x20 emb mcp [--workspace PATH] [--socket PATH] [--grant-tx=<dev>] [--grant-flash=<dev>]\n\
          \n\
          Workspace resolution walks upward from cwd for workspace.toml and never falls back.\n\
-         IPC uses a local Unix socket ($EMB_SOCKET overrides). Start `embd` first."
+         IPC uses a local Unix socket ($EMB_SOCKET overrides). Start `embd` first.\n\
+         Run `emb <subcommand> --help` for the same usage block."
     );
 }

@@ -66,7 +66,9 @@ cargo run -p daemon --bin emb -- doctor --json
 
 ```bash
 # Builds release binaries, installs emb/embd to ~/.local/bin,
-# libduckdb.so to ~/.local/lib/embeddedbench and the systemd user unit:
+# libduckdb.so to ~/.local/lib/embeddedbench, the systemd user unit and the
+# probebench skill to ~/.local/share/embeddedbench/skills/probebench
+# (symlinked into ~/.agents/skills and ~/.claude/skills when present):
 # (builds with --features probe-rs-backend so real SWD flash/reset/RTT work)
 ./scripts/install-headless.sh
 systemctl --user daemon-reload

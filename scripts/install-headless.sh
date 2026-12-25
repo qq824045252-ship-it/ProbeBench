@@ -7,6 +7,8 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib/embeddedbench"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SKILL_SRC="$ROOT/skills/probebench/SKILL.md"
+SKILL_DIR="$PREFIX/share/embeddedbench/skills/probebench"
 
 cd "$ROOT"
 # `probe-rs-backend` is required for real SWD flash/reset and RTT (`rtt_swd`)
@@ -32,11 +34,19 @@ if [ -z "$DLL_DIR" ]; then
   exit 1
 fi
 
-install -d "$BIN_DIR" "$LIB_DIR" "$UNIT_DIR"
+install -d "$BIN_DIR" "$LIB_DIR" "$UNIT_DIR" "$SKILL_DIR"
 install -m 0755 "$ROOT/target/release/embd" "$BIN_DIR/embd"
 install -m 0755 "$ROOT/target/release/emb" "$BIN_DIR/emb"
 install -m 0644 "$DLL_DIR/libduckdb.so" "$LIB_DIR/libduckdb.so"
 install -m 0644 "$ROOT/packaging/embd.service" "$UNIT_DIR/embd.service"
+install -m 0644 "$SKILL_SRC" "$SKILL_DIR/SKILL.md"
+
+# Expose the bundled skill to local agent skill directories when present.
+for AGENT_SKILLS in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+  if [ -d "$AGENT_SKILLS" ]; then
+    ln -sfn "$PREFIX/share/embeddedbench/skills/probebench" "$AGENT_SKILLS/probebench"
+  fi
+done
 
 cat <<EOF
 Installed:
@@ -44,6 +54,7 @@ Installed:
   $BIN_DIR/emb
   $LIB_DIR/libduckdb.so
   $UNIT_DIR/embd.service
+  $SKILL_DIR/SKILL.md
 
 The installed binaries carry rpath \$ORIGIN/../lib/embeddedbench, so direct use works
 without LD_LIBRARY_PATH. Add to your shell profile:

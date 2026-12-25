@@ -1367,6 +1367,48 @@ impl WorkspaceRuntime {
         Ok(report)
     }
 
+    /// Extract `@SYNC` anchors from UART text decoded out of the same logic
+    /// capture (e.g. D1=UART_TX). These anchors share the capture's timebase and
+    /// current MCU boot, unlike anchors persisted from an earlier session.
+    fn anchors_from_capture_uart(
+        &self,
+        import: &storage::DigitalImport,
+    ) -> Vec<sync_align::RttSyncAnchor> {
+        let mut bits: HashMap<String, u8> = HashMap::new();
+        for (bit, name) in &import.signals {
+            bits.insert(name.clone(), *bit);
+        }
+        let raw: Vec<(i64, u64)> = import
+            .transitions
+            .iter()
+            .map(|t| (t.ts_ns, t.mask))
+            .collect();
+        let frames = pipeline::protocol::decode_uart(&raw, &bits);
+        if frames.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for frame in frames {
+            for &b in &frame.bytes {
+                if b == b'\n' {
+                    if let Some(a) = sync_align::parse_rtt_sync_line(&line) {
+                        out.push(a);
+                    }
+                    line.clear();
+                } else if b != b'\r' {
+                    line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            if let Some(a) = sync_align::parse_rtt_sync_line(&line) {
+                out.push(a);
+            }
+        }
+        out
+    }
+
     fn try_hw_sync(
         &self,
         import: &storage::DigitalImport,
@@ -1398,23 +1440,48 @@ impl WorkspaceRuntime {
             .map(|t| (t.ts_ns, t.mask))
             .collect();
         let pulses = sync_align::extract_pulses_from_transitions(&raw, sync_bit, sample_rate_hz);
-        let mut anchors = self.ring.lock().unwrap().sync_anchors();
-        if anchors.len() < 2 {
-            if let Ok(rows) = self.store.meta().list_recent_sync_anchors(&import.device_id, 300) {
-                anchors = rows
-                    .into_iter()
-                    .map(|r| sync_align::RttSyncAnchor {
-                        seq: r.seq,
-                        mcu_us: r.mcu_us,
-                        host_ts_ns: Some(r.host_ts_ns),
-                    })
-                    .collect();
+        // Prefer `@SYNC` anchors decoded from UART TX inside this same capture:
+        // they belong to the current capture timebase / MCU boot, while anchors
+        // from the ring or meta.sqlite may be stale after a flash/reset or when
+        // the serial port stopped delivering lines. Pairing pulses with stale
+        // anchors still matches the 4-beat pattern but inflates the OLS
+        // residual above 1 us (RESIDUAL_EXCEEDED).
+        let fresh = self.anchors_from_capture_uart(import);
+        let anchors = if !fresh.is_empty() {
+            let now_host = host_epoch_ns();
+            {
+                let mut ring = self.ring.lock().unwrap();
+                for mut a in fresh.clone() {
+                    a.host_ts_ns = Some(now_host);
+                    ring.push_sync_anchor(a);
+                }
             }
-        }
-        // Only the most recent time window / 300 anchors participate in the
-        // fit: stale history from an earlier MCU boot must not be mixed into
-        // the OLS pairing.
-        let anchors = sync_align::window_sync_anchors(&anchors, 300);
+            for a in &fresh {
+                let _ = self
+                    .store
+                    .meta()
+                    .insert_sync_anchor(&import.device_id, a.seq, a.mcu_us, now_host);
+            }
+            sync_align::window_sync_anchors(&fresh, 300)
+        } else {
+            let mut anchors = self.ring.lock().unwrap().sync_anchors();
+            if anchors.len() < 2 {
+                if let Ok(rows) = self.store.meta().list_recent_sync_anchors(&import.device_id, 300) {
+                    anchors = rows
+                        .into_iter()
+                        .map(|r| sync_align::RttSyncAnchor {
+                            seq: r.seq,
+                            mcu_us: r.mcu_us,
+                            host_ts_ns: Some(r.host_ts_ns),
+                        })
+                        .collect();
+                }
+            }
+            // Only the most recent time window / 300 anchors participate in the
+            // fit: stale history from an earlier MCU boot must not be mixed into
+            // the OLS pairing.
+            sync_align::window_sync_anchors(&anchors, 300)
+        };
         Some(sync_align::align_sync_with_rtt(&pulses, &anchors, sample_rate_hz))
     }
 

@@ -1514,3 +1514,116 @@ fn export_streams_over_64kb_via_control_and_cli() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Build a VCD containing a UART TX text stream on D0 plus PA2 SYNC pulses on
+/// D1. `offset_us`/`scale` map MCU microseconds onto VCD nanoseconds.
+fn uart_and_sync_vcd(
+    text: &str,
+    offset_us: f64,
+    scale: f64,
+    anchors: &[(u32, u64)],
+) -> String {
+    // UART 8N1 at 115200 baud, LSB-first, idle high.
+    let bit_ns = 1e9 / 115200.0;
+    let mut tx: Vec<(i64, u8)> = Vec::new();
+    let mut t = 1000.0f64;
+    for ch in text.bytes() {
+        let mut bits: Vec<u8> = vec![0]; // start bit
+        for b in 0..8 {
+            bits.push((ch >> b) & 1);
+        }
+        bits.push(1); // stop bit
+        for b in bits {
+            tx.push((t.round() as i64, b));
+            t += bit_ns;
+        }
+    }
+    let mut vcd = String::from(
+        "$timescale 1 ns $end\n$scope module top $end\n$var wire 1 ! TXD $end\n$var wire 1 \" SYNC $end\n$upscope $end\n$enddefinitions $end\n#0\n1!\n0\"\n",
+    );
+    let mut events: Vec<(i64, char, u8)> = Vec::new();
+    for &(ts, v) in &tx {
+        events.push((ts, '!', v));
+    }
+    for (seq, mcu_us) in anchors {
+        let rise = ((*mcu_us as f64 - offset_us) / scale * 1000.0).round() as i64;
+        let width = if seq % 4 == 0 { 20_000 } else { 5_000 };
+        events.push((rise, '"', 1));
+        events.push((rise + width, '"', 0));
+    }
+    events.sort_by_key(|e| e.0);
+    for (ts, id, v) in events {
+        vcd.push_str(&format!("#{ts}\n{v}{id}\n"));
+    }
+    vcd
+}
+
+#[test]
+fn hw_sync_prefers_capture_embedded_uart_anchors_over_stale_ring_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string()),
+        "\n[logic_capture]\nbackend = \"sigrok-cli\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 4000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n"
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    // Stale anchors from an earlier session/boot with irregular cadence: pairing
+    // the capture's SYNC pulses against these inflates the OLS residual.
+    let mut stale_lines = String::new();
+    for s in 0..8u32 {
+        let jitter = if s % 2 == 1 { 8_000 } else { 0 };
+        stale_lines.push_str(&format!(
+            "@SYNC seq={} us={}\n",
+            s,
+            1_000_000u64 + s as u64 * 200_000 + jitter
+        ));
+    }
+    pty.write_master(stale_lines.as_bytes()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || rt.sync_anchors().len() >= 8));
+
+    // Fresh anchors embedded in the same capture's UART TX stream, regular
+    // 200 ms cadence in a much later MCU boot range.
+    let fs = 4_000_000.0f64;
+    let offset_us = 49_000_000.0f64;
+    let scale = 1.0 + 20e-6;
+    let anchors: Vec<(u32, u64)> = (100..108u32)
+        .map(|s| (s, 50_000_000 + (s - 100) as u64 * 200_000))
+        .collect();
+    let mut text = String::new();
+    for (seq, us) in &anchors {
+        text.push_str(&format!("@SYNC seq={seq} us={us}\r\n"));
+    }
+    let vcd_path = dir.path().join("capture.vcd");
+    std::fs::write(&vcd_path, uart_and_sync_vcd(&text, offset_us, scale, &anchors)).unwrap();
+
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "sample_rate_hz": fs,
+                "time_offset_ns": 0,
+                "channels": "D0=TXD,D1=SYNC"
+            }),
+        )
+        .expect("import vcd");
+    let sync = &res["sync"];
+    assert_eq!(sync["mode"], json!("sync_hw"), "{res}");
+    assert!(sync["residual_us"].as_f64().unwrap() < 1.0, "{res}");
+    let matched = sync["matched_anchors"].as_u64().unwrap();
+    assert!(matched >= 4, "matched {matched}: {res}");
+    let ch_offset = sync["offset_us"].as_f64().unwrap();
+    assert!((ch_offset - offset_us).abs() < 5.0, "offset {ch_offset}: {res}");
+
+    // Fresh anchors from the capture are also persisted for later offline use.
+    let n = rt.sql("SELECT count(*) AS n FROM sync_anchors", 10).unwrap();
+    assert!(n.rows[0][0].as_i64().unwrap() >= 16, "{n:?}");
+    rt.shutdown();
+}

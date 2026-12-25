@@ -20,8 +20,13 @@ health, `logic_watch`, and persisted `.spt` `history`.
 - `hardware: "offline"` + `offline_hint` + `history` = board disconnected but
   `.spt` history still queryable via `emb sql`, `emb spectrum` (falls back to
   `.spt`, `source: "spt"`), and `emb export`.
-- `sync.mode = "sync_hw"` = logic captures hardware-aligned; any `asof_fallback`
-  `reason_code` is a quality warning.
+- `sync.mode = "sync_hw"` = hardware-aligned; `asof_fallback` is a warning.
+  Sync needs only the SYNC wire (`PA2->D2=SYNC`) + GND: the line is
+  self-describing (40 us preamble + 32-bit MCU `us` as 5/20 us widths, 20 us
+  gaps), no `UART_TX` or RTT needed. Legacy 4-beat firmware falls back to
+  same-capture UART `@SYNC` anchors, then persisted ring/meta;
+  `RESIDUAL_EXCEEDED` usually means stale anchors from an older boot, not
+  wiring. Priority: SYNC frames > UART > history.
 
 ## 2. Query with `emb sql` (preset views first)
 

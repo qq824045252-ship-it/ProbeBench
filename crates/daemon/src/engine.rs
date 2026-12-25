@@ -1440,12 +1440,17 @@ impl WorkspaceRuntime {
             .map(|t| (t.ts_ns, t.mask))
             .collect();
         let pulses = sync_align::extract_pulses_from_transitions(&raw, sync_bit, sample_rate_hz);
-        // Prefer `@SYNC` anchors decoded from UART TX inside this same capture:
-        // they belong to the current capture timebase / MCU boot, while anchors
-        // from the ring or meta.sqlite may be stale after a flash/reset or when
-        // the serial port stopped delivering lines. Pairing pulses with stale
-        // anchors still matches the 4-beat pattern but inflates the OLS
-        // residual above 1 us (RESIDUAL_EXCEEDED).
+        // Preferred: self-describing SYNC frames on the sync line alone (40 us
+        // preamble + 32-bit MCU microsecond value encoded as 5/20 us pulses).
+        // No UART/RTT text is needed; update sync health from these frames and
+        // return immediately.
+        if let Some(result) = sync_align::align_sync_frames(&pulses, sample_rate_hz) {
+            return Some(result);
+        }
+        // Legacy protocol: 4-beat 5/20 us pulses carry no timestamp, so pair them
+        // with `@SYNC seq/us` anchors. Prefer anchors decoded from the same
+        // capture's UART TX so stale anchors from an earlier boot cannot inflate
+        // the OLS residual into RESIDUAL_EXCEEDED.
         let fresh = self.anchors_from_capture_uart(import);
         let anchors = if !fresh.is_empty() {
             let now_host = host_epoch_ns();

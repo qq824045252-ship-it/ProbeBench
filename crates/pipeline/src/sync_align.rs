@@ -359,6 +359,122 @@ pub fn extract_pulses_from_transitions(
     extract_sync_pulses(&edges, nominal_sample_rate_hz)
 }
 
+/// One self-describing SYNC frame decoded from pulse widths on the sync line:
+/// 40 us preamble followed by 32 bits (LSB first) of the MCU microsecond
+/// timestamp, where a 5 us pulse is bit 0 and a 20 us pulse is bit 1. All
+/// pulses are separated by ~20 us low gaps. This carries the timestamp on the
+/// SYNC wire alone, so hardware alignment does not need UART/RTT `@SYNC` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFrame {
+    /// Sample index of the preamble rising edge.
+    pub rise_sample: u64,
+    /// Low 32 bits of the MCU microsecond timestamp.
+    pub mcu_us: u64,
+}
+
+/// Decode self-describing SYNC frames from already-extracted pulses.
+pub fn decode_sync_frames(pulses: &[LogicPulse], sample_rate_hz: f64) -> Vec<SyncFrame> {
+    if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
+        return Vec::new();
+    }
+    let us_per_sample = 1_000_000.0 / sample_rate_hz;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < pulses.len() {
+        let p = pulses[i];
+        // Preamble is nominally 40 us; bit pulses are 5 us / 20 us.
+        if p.width_us >= 30.0 {
+            let start = p.rise_sample;
+            let mut val: u64 = 0;
+            let mut bit = 0u32;
+            let mut prev = p;
+            let mut j = i + 1;
+            while j < pulses.len() && bit < 32 {
+                let q = pulses[j];
+                let gap_us = ((q.rise_sample as f64) * us_per_sample)
+                    - ((prev.rise_sample as f64) * us_per_sample + prev.width_us);
+                // Inter-bit gaps are ~20 us; a new frame starts ~200 ms later.
+                if gap_us > 100.0 {
+                    break;
+                }
+                if q.width_us >= 12.5 {
+                    val |= 1u64 << bit;
+                }
+                bit += 1;
+                prev = q;
+                j += 1;
+            }
+            if bit == 32 {
+                out.push(SyncFrame {
+                    rise_sample: start,
+                    mcu_us: val,
+                });
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Align PA2 pulses using self-describing SYNC frames (no UART/RTT needed).
+/// Returns `None` when the capture does not contain at least two valid frames,
+/// so callers can fall back to legacy 4-beat + UART @SYNC anchor matching.
+pub fn align_sync_frames(
+    pulses: &[LogicPulse],
+    sample_rate_hz: f64,
+) -> Option<SyncAlignmentResult> {
+    if !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
+        return None;
+    }
+    let frames = decode_sync_frames(pulses, sample_rate_hz);
+    if frames.len() < 2 {
+        return None;
+    }
+    // Unwrap the 32-bit microsecond counter across frames (wraps every ~71.6 min).
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(frames.len());
+    let mut full: u64 = frames[0].mcu_us & 0xFFFF_FFFF;
+    pairs.push((frames[0].rise_sample as f64, full as f64));
+    for f in &frames[1..] {
+        let prev_raw = full & 0xFFFF_FFFF;
+        let raw = f.mcu_us & 0xFFFF_FFFF;
+        let delta = if raw >= prev_raw {
+            raw - prev_raw
+        } else {
+            (1u64 << 32) - prev_raw + raw
+        };
+        full = full.wrapping_add(delta);
+        pairs.push((f.rise_sample as f64, full as f64));
+    }
+    let nominal_us_per_sample = 1_000_000.0 / sample_rate_hz;
+    let (offset_us, scale, max_res, rms) = ols_fit(&pairs)?;
+    let rel_err = (scale - nominal_us_per_sample).abs() / nominal_us_per_sample;
+    if rel_err > 0.005 {
+        return None;
+    }
+    if max_res < 1.0 {
+        Some(SyncAlignmentResult::Synced {
+            offset_us,
+            time_scale_us_per_sample: scale,
+            matched_anchors: pairs.len(),
+            max_residual_us: max_res,
+            rms_residual_us: rms,
+        })
+    } else {
+        Some(SyncAlignmentResult::FallbackAsof {
+            reason_code: "RESIDUAL_EXCEEDED".into(),
+            suggested_action:
+                "检查 SYNC 飞线共地与采样时钟；自描述帧应为 40us 前导 + 32bit（5/20us 脉宽，20us 间隔）".into(),
+            detail: format!(
+                "SYNC 自描述帧匹配 {} 个，但最大残差 {:.2} us >= 1.0 us",
+                pairs.len(),
+                max_res
+            ),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +765,90 @@ mod tests {
             }
             other => panic!("expected synced on real capture, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod self_describing_tests {
+    use super::*;
+
+    fn frame_pulses(frames: &[(u64, u32)], fs: f64, offset_us: f64) -> Vec<LogicPulse> {
+        // Encode frames at nominal sample rate with optional clock offset.
+        let mut out = Vec::new();
+        for &(rise_sample, mcu_us) in frames {
+            let mut t_us = (rise_sample as f64) / fs * 1_000_000.0 + offset_us;
+            out.push(LogicPulse {
+                rise_sample: (t_us * fs / 1e6).round() as u64,
+                width_us: 40.0,
+                is_wide: true,
+            });
+            t_us += 40.0 + 20.0;
+            for b in 0..32u32 {
+                let w = if (mcu_us >> b) & 1 == 1 { 20.0 } else { 5.0 };
+                out.push(LogicPulse {
+                    rise_sample: (t_us * fs / 1e6).round() as u64,
+                    width_us: w,
+                    is_wide: w >= 12.0,
+                });
+                t_us += w + 20.0;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_and_aligns_self_describing_sync_frames_without_uart() {
+        let fs = 24_000_000.0;
+        // Two frames 200 ms apart, MCU timestamps in a later boot range.
+        let base_us = 3_000_000_000u64;
+        let frames = vec![
+            (2_400_000u64, (base_us & 0xFFFF_FFFF) as u32),
+            (7_200_000u64, ((base_us + 200_000) & 0xFFFF_FFFF) as u32),
+        ];
+        let pulses = frame_pulses(&frames, fs, 0.0);
+        let decoded = decode_sync_frames(&pulses, fs);
+        assert_eq!(decoded.len(), 2, "{decoded:?}");
+        assert_eq!(decoded[0].mcu_us, base_us & 0xFFFF_FFFF);
+        let res = align_sync_frames(&pulses, fs).expect("self-describing align");
+        match res {
+            SyncAlignmentResult::Synced {
+                matched_anchors,
+                max_residual_us,
+                time_scale_us_per_sample,
+                ..
+            } => {
+                assert_eq!(matched_anchors, 2);
+                assert!(max_residual_us < 1.0, "residual {max_residual_us}");
+                assert!((time_scale_us_per_sample - 1e6 / fs).abs() < 1e-9);
+            }
+            other => panic!("expected synced, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn self_describing_align_unwraps_32bit_counter_and_ignores_legacy_pulses() {
+        let fs = 1_000_000.0;
+        let frames = vec![
+            (100_000u64, 0xFFFF_FF00u32),
+            (300_000u64, 0x0003_0C40u32),
+        ];
+        let pulses = frame_pulses(&frames, fs, 0.0);
+        let res = align_sync_frames(&pulses, fs).expect("wrapped frames");
+        assert!(res.is_synced(), "{res:?}");
+
+        // Legacy 4-beat stream (5/20 us pulses, no 40 us preamble) must not be
+        // misread as self-describing frames: the caller falls back to anchors.
+        let legacy: Vec<LogicPulse> = (0..16)
+            .map(|i| {
+                let w = if i % 4 == 0 { 20.0 } else { 5.0 };
+                LogicPulse {
+                    rise_sample: i as u64 * 60_000,
+                    width_us: w,
+                    is_wide: w >= 12.0,
+                }
+            })
+            .collect();
+        assert!(decode_sync_frames(&legacy, fs).is_empty());
+        assert!(align_sync_frames(&legacy, fs).is_none());
     }
 }

@@ -1041,6 +1041,9 @@ fn docs_and_instructions_contracts() {
         "PAUSED_BY_HUMAN",
         "LOCKED_BY_HUMAN",
         "WORKSPACE_NOT_FOUND",
+        "self-describing",
+        "SYNC wire",
+        "RESIDUAL_EXCEEDED",
     ] {
         assert!(skill.contains(needle), "SKILL.md missing `{needle}`");
     }

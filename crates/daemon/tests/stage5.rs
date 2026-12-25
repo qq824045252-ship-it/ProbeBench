@@ -1627,3 +1627,84 @@ fn hw_sync_prefers_capture_embedded_uart_anchors_over_stale_ring_anchors() {
     assert!(n.rows[0][0].as_i64().unwrap() >= 16, "{n:?}");
     rt.shutdown();
 }
+
+/// VCD with self-describing PA2 SYNC frames only (no UART TX channel):
+/// 40 us preamble + 32 bits (LSB first) encoded as 5 us (0) / 20 us (1)
+/// pulses separated by 20 us low gaps. Each entry is (time_us, mcu_us): the
+/// edge time in the capture vs the MCU microsecond value carried by the frame.
+fn self_describing_sync_vcd(frames_us: &[(u64, u64)]) -> String {
+    let mut vcd = String::from(
+        "$timescale 1 us $end\n$scope module top $end\n$var wire 1 ! SYNC $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n",
+    );
+    let mut events: Vec<(i64, u8)> = Vec::new();
+    for &(time_us, mcu_us) in frames_us {
+        let mut t = time_us as i64;
+        events.push((t, 1));
+        events.push((t + 40, 0));
+        t += 60;
+        for b in 0..32u32 {
+            let w = if (mcu_us >> b) & 1 == 1 { 20 } else { 5 };
+            events.push((t, 1));
+            events.push((t + w, 0));
+            t += w + 20;
+        }
+    }
+    events.sort_by_key(|e| e.0);
+    for (ts, v) in events {
+        vcd.push_str(&format!("#{ts}\n{v}!\n"));
+    }
+    vcd
+}
+
+#[test]
+fn hw_sync_works_from_self_describing_sync_line_without_uart_tx() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = PtyPair::new().unwrap();
+    let toml = format!(
+        "{}{}",
+        recording_header(),
+        uart_device_toml("dev", &pty.slave_path_string())
+    );
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(&ws, toml).unwrap();
+    let rt = WorkspaceRuntime::open(ws).unwrap();
+    wait_connected(&rt, &["dev.uart"]);
+
+    // Two frames, 200 ms apart, encoded directly on SYNC. No UART TX channel in
+    // the capture at all — hardware sync must stand on the SYNC wire alone.
+    let fs = 24_000_000.0f64;
+    let base_us = 3_000_000_000u64;
+    let frames = [
+        (10_000u64, base_us & 0xFFFF_FFFF),
+        (210_000u64, (base_us + 200_000) & 0xFFFF_FFFF),
+    ];
+    let vcd_path = dir.path().join("selfsync.vcd");
+    std::fs::write(&vcd_path, self_describing_sync_vcd(&frames)).unwrap();
+
+    let res = rt
+        .control(
+            "import_vcd",
+            Some("dev"),
+            json!({
+                "path": vcd_path.to_str().unwrap(),
+                "sample_rate_hz": fs,
+                "time_offset_ns": 0,
+                "channels": "D0=SYNC"
+            }),
+        )
+        .expect("import self-describing sync vcd");
+    let sync = &res["sync"];
+    assert_eq!(sync["mode"], json!("sync_hw"), "{res}");
+    assert!(sync["residual_us"].as_f64().unwrap() < 1.0, "{res}");
+    assert!(sync["matched_anchors"].as_u64().unwrap() >= 2, "{res}");
+    let scale = sync["time_scale_us_per_sample"].as_f64().unwrap();
+    assert!((scale - 1e6 / fs).abs() < 1e-9, "scale {scale}: {res}");
+    // Sample 0 (capture time 0) corresponds to MCU us 3_000_000_000 - 10_000
+    // because the first frame rises at capture time 10 ms (within 1 us).
+    let offset = sync["offset_us"].as_f64().unwrap();
+    assert!(
+        (offset - (3_000_000_000.0 - 10_000.0)).abs() < 1.0,
+        "offset {offset}: {res}"
+    );
+    rt.shutdown();
+}

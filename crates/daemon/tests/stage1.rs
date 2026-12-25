@@ -948,6 +948,29 @@ fn cli_end_to_end_and_workspace_not_found_gate() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(report["checks"].is_array());
 
+    // Under AI_AGENT=1 with non-TTY stdout, `emb doctor` auto-switches to JSON; `--human` overrides it.
+    let out = Command::new(env!("CARGO_BIN_EXE_emb"))
+        .args(["doctor"])
+        .current_dir(other_dir.path())
+        .env("EMB_SOCKET", &socket)
+        .env("AI_AGENT", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["checks"].is_array());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_emb"))
+        .args(["doctor", "--human"])
+        .current_dir(other_dir.path())
+        .env("EMB_SOCKET", &socket)
+        .env("AI_AGENT", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("EmbeddedBench doctor:"), "{text}");
+
     // `emb <subcmd> --help` and `emb ctl <action> --help` print usage and exit 0
     // without touching the daemon or requiring a workspace.
     for args in [

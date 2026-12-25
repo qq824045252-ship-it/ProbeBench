@@ -7,6 +7,7 @@ use daemon::rpc::{
 };
 use dsp::FilterSpec;
 use serde_json::{json, Value};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -724,15 +725,39 @@ fn cmd_ctl(args: &[String]) -> CliResult {
     dispatch(&socket, envelope)
 }
 
+const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",
+    "AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "COPILOT_AGENT",
+    "COPILOT_CLI",
+    "COPILOT_AGENT_SESSION_ID",
+];
+
+fn is_agent_env() -> bool {
+    AGENT_ENV_VARS.iter().any(|key| {
+        std::env::var(key).is_ok_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 fn cmd_doctor(args: &[String]) -> CliResult {
     let mut workspace = None;
-    let mut json_out = false;
+    let mut json_out: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
         let (key, inline) = split_flag(&args[i]);
         match key {
             "--workspace" => workspace = Some(next_value(args, &mut i, inline)?),
-            "--json" => json_out = true,
+            "--json" => json_out = Some(true),
+            "--human" => json_out = Some(false),
             other => return Err(usage_error(&format!("unknown doctor flag `{other}`"))),
         }
         i += 1;
@@ -745,7 +770,8 @@ fn cmd_doctor(args: &[String]) -> CliResult {
         path
     });
     let report = run_doctor(ws_path.as_deref());
-    if json_out {
+    let use_json = json_out.unwrap_or_else(|| !std::io::stdout().is_terminal() && is_agent_env());
+    if use_json {
         println!("{}", serde_json::to_string(&report).unwrap_or_default());
     } else {
         print!("{}", render_human(&report));
@@ -776,7 +802,7 @@ fn print_help() {
          \x20         import-csv --file F [--device-id D] [--bank-id N] [--anchor-ns N] [--time-offset-ns N] [--time-scale F]\n\
          \x20                    [--sample-rate-hz F] [--channels D1=UART_TX,D2=SYNC]\n\
          \x20         lock | unlock | pause --device-id D [--port-id P] | resume --device-id D [--port-id P]\n\
-         \x20 emb doctor [--json] [--workspace PATH]\n\
+         \x20 emb doctor [--json|--human] [--workspace PATH]\n\
          \n\
          Workspace resolution walks upward from cwd for workspace.toml and never falls back.\n\
          IPC uses a local Unix socket ($EMB_SOCKET overrides). Start `embd` first.\n\

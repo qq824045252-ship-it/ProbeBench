@@ -43,7 +43,10 @@ pub fn render_logic(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> imp
         }
         let levels = channels
             .iter()
-            .map(|(bit, name)| format!("{name}={}", (mask >> *bit) & 1))
+            .map(|(bit, name)| {
+                let v = if *bit < 32 { (mask >> *bit) & 1 } else { 0 };
+                format!("{name}={v}")
+            })
             .collect::<Vec<_>>()
             .join(" ");
         Some(format!("t=+{:.2}us  {levels}", (ht - t_min as f64) / 1000.0))
@@ -176,11 +179,13 @@ pub fn render_logic(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> imp
         .child(div().text_color(theme::fg_branch()).child("|"))
         .child(tui_btn("logic-z-dec", "[-]", false, cx.listener(|this, _, _, cx| {
             this.logic_zoom = (this.logic_zoom / 2).max(1);
+            this.logic_hover_time_ns = None;
             cx.notify();
         })))
         .child(div().text_color(theme::fg()).child(format!("{}x", app.logic_zoom)))
         .child(tui_btn("logic-z-inc", "[+]", false, cx.listener(|this, _, _, cx| {
             this.logic_zoom = (this.logic_zoom * 2).min(16);
+            this.logic_hover_time_ns = None;
             cx.notify();
         })))
         .child(div().text_color(theme::fg_branch()).child("|"))

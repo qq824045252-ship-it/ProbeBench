@@ -485,7 +485,7 @@ pub fn render_storage_modal(
                                 .id(SharedString::from(format!("seg-ld-{}", seg.id)))
                                 .text_color(if sel { theme::bg() } else { theme::green() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.storage_notice = Some(format!("loaded {sfile} into replay"));
+                                    this.storage_notice = Some(format!("preview: selected {sfile} (local UI only)"));
                                     cx.notify();
                                 }))
                                 .child("[load]"),
@@ -496,7 +496,7 @@ pub fn render_storage_modal(
                                 .text_color(if sel { theme::bg() } else { theme::red() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.rec_state.segments.retain(|x| x.id != del_id);
-                                    this.storage_notice = Some(format!("deleted {del_id}"));
+                                    this.storage_notice = Some(format!("preview: removed {del_id} from list (local UI only)"));
                                     cx.notify();
                                 }))
                                 .child("[del]"),
@@ -585,9 +585,9 @@ pub fn render_storage_modal(
                             cx.listener(|this, _, _, cx| {
                                 this.rec_state.active = !this.rec_state.active;
                                 this.storage_notice = Some(if this.rec_state.active {
-                                    "recording started".into()
+                                    "preview: recording indicator on (local UI only)".into()
                                 } else {
-                                    "recording paused".into()
+                                    "preview: recording indicator off (local UI only)".into()
                                 });
                                 cx.notify();
                             }),

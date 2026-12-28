@@ -151,10 +151,15 @@ pub struct SpectrumQuality {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilterSummary {
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub cutoff_hz: f64,
+    #[serde(default)]
     pub before_rms: f64,
+    #[serde(default)]
     pub after_rms: f64,
+    #[serde(default)]
     pub attenuation_db: f64,
 }
 
@@ -163,18 +168,30 @@ pub struct SpectrumReport {
     pub fs_hz: f64,
     pub resolution_hz: f64,
     pub sample_count: usize,
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub fundamental_hz: Option<f64>,
+    #[serde(default)]
     pub thd_db: Option<f64>,
+    #[serde(default)]
     pub thd_percent: Option<f64>,
+    #[serde(default)]
     pub snr_db: Option<f64>,
+    #[serde(default)]
     pub sinad_db: Option<f64>,
+    #[serde(default)]
     pub enob_bits: Option<f64>,
+    #[serde(default)]
     pub suppressed_due_to_jitter: bool,
+    #[serde(default)]
     pub notes: Vec<String>,
     pub quality: SpectrumQuality,
+    #[serde(default)]
     pub psd: Vec<PsdPoint>,
+    #[serde(default)]
     pub harmonics: Vec<HarmonicPeak>,
+    #[serde(default)]
     pub filtered: Option<FilterSummary>,
 }
 
@@ -207,6 +224,7 @@ pub struct DoctorCheck {
     pub name: String,
     pub status: String,
     pub detail: String,
+    #[serde(default, alias = "fix_command")]
     pub remediation: Option<String>,
 }
 
@@ -214,6 +232,77 @@ pub struct DoctorCheck {
 pub struct DoctorReport {
     pub overall: String,
     pub checks: Vec<DoctorCheck>,
+}
+
+/// Parses `daemon::doctor::DoctorReport` (`{ ok, checks: [{ name, status, detail, fix_command }] }`)
+/// as well as the UI format (`{ overall, checks: [{ ..., remediation }] }`).
+pub fn parse_doctor_value(val: &Value) -> Option<DoctorReport> {
+    let checks_arr = val.get("checks")?.as_array()?;
+    let mut checks = Vec::with_capacity(checks_arr.len());
+    let mut has_fail = false;
+    let mut has_warn = false;
+    for c in checks_arr {
+        let status = c
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("warn")
+            .to_string();
+        if status == "fail" || status == "error" {
+            has_fail = true;
+        } else if status != "ok" {
+            has_warn = true;
+        }
+        let remediation = c
+            .get("remediation")
+            .or_else(|| c.get("fix_command"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        checks.push(DoctorCheck {
+            name: c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            status,
+            detail: c.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            remediation,
+        });
+    }
+    let overall = val
+        .get("overall")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| match val.get("ok").and_then(|v| v.as_bool()) {
+            Some(true) => "ok".into(),
+            Some(false) if has_fail => "fail".into(),
+            Some(false) => "warn".into(),
+            None if has_fail => "fail".into(),
+            None if has_warn => "warn".into(),
+            None => "ok".into(),
+        });
+    Some(DoctorReport { overall, checks })
+}
+
+/// Parses `dsp::SpectrumReport` returned by `embd`, normalizing nested `filtered.filter.{kind,cutoff_hz}`
+/// and optional `source` into the UI's `SpectrumReport`.
+pub fn parse_spectrum_value(val: &Value) -> Option<SpectrumReport> {
+    let mut normalized = val.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        if obj.get("source").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("source".into(), Value::String("ring".into()));
+        }
+        if let Some(flt) = obj.get_mut("filtered").and_then(|v| v.as_object_mut()) {
+            if let Some(inner) = flt.get("filter").and_then(|v| v.as_object()).cloned() {
+                if !flt.contains_key("kind") {
+                    if let Some(k) = inner.get("kind") {
+                        flt.insert("kind".into(), k.clone());
+                    }
+                }
+                if !flt.contains_key("cutoff_hz") {
+                    if let Some(c) = inner.get("cutoff_hz") {
+                        flt.insert("cutoff_hz".into(), c.clone());
+                    }
+                }
+            }
+        }
+    }
+    serde_json::from_value(normalized).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

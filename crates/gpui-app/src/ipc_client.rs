@@ -32,6 +32,7 @@ impl IpcClient {
         self.workspace.as_deref()
     }
 
+    #[allow(dead_code)]
     pub fn socket_path(&self) -> &std::path::Path {
         &self.socket
     }

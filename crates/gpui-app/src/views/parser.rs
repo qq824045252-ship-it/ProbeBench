@@ -643,7 +643,7 @@ pub fn render_parser(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> im
                     "[apply rule]",
                     true,
                     cx.listener(move |this, _, _, cx| {
-                        this.parser_saved_notice = Some(format!("applied {apply_kind} -> {apply_ep}"));
+                        this.parser_saved_notice = Some(format!("local preview: {apply_kind} -> {apply_ep} (edit workspace.toml in 6:config to persist)"));
                         cx.notify();
                     }),
                 ))

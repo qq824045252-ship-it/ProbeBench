@@ -126,8 +126,7 @@ pub fn render_sql(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> impl 
                 .text_color(theme::fg_muted())
                 .hover(|s| s.bg(theme::bg_hover_alt()).text_color(theme::fg_bright()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sql_export_notice = Some(format!("exported {tbl}.{fmt}"));
-                    cx.notify();
+                    this.export_sql_table(tbl, fmt, cx);
                 }))
                 .child(format!("-> {tbl}.{fmt}")),
         );

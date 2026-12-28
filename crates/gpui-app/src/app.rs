@@ -1,8 +1,9 @@
 use crate::ipc_client::IpcClient;
 use crate::model::{
     compute_local_spectrum, default_discovered_interfaces, demo_snapshot, demo_sql_query,
-    format_device_toml, generate_spi_logic, generate_waveforms, parse_scan_response,
-    parse_sql_value, parse_vcd_or_csv, ActionLogRow, AnnotationItem, BinaryField, DeviceConfig,
+    format_device_toml, generate_spi_logic, generate_waveforms, parse_doctor_value,
+    parse_scan_response, parse_spectrum_value, parse_sql_value, parse_vcd_or_csv, ActionLogRow,
+    AnnotationItem, BinaryField, DeviceConfig,
     DiscoveredInterface, JfChannel, LogicTransition, NewConnDraft, ParserPipeline, PortConfig,
     PortRuntime, ProtocolFrame, RecSegment, RecordingUiState, SignalSimConfig, SqlResult,
     WaveformPoint, WorkbenchSnapshot,
@@ -74,6 +75,7 @@ pub struct ProbeBenchApp {
     pub snapshot: WorkbenchSnapshot,
     pub extra_devices: Vec<DeviceConfig>,
     pub daemon_online: bool,
+    pub has_synced_daemon: bool,
     pub load_error: Option<String>,
     pub last_now_ns: i64,
 
@@ -219,6 +221,7 @@ impl ProbeBenchApp {
             snapshot: snap,
             extra_devices: Vec::new(),
             daemon_online: false,
+            has_synced_daemon: false,
             load_error: Some("embd socket offline — interactive local preview active".into()),
             last_now_ns: 0,
 
@@ -357,6 +360,7 @@ impl ProbeBenchApp {
 
     fn start_live_poll_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut offline_ticks: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(350))
@@ -368,8 +372,16 @@ impl ProbeBenchApp {
                     break;
                 };
                 if !online {
+                    offline_ticks = offline_ticks.saturating_add(1);
+                    if offline_ticks >= 8 {
+                        offline_ticks = 0;
+                        let _ = this.update(cx, |this, cx| {
+                            this.refresh_from_daemon(cx);
+                        });
+                    }
                     continue;
                 }
+                offline_ticks = 0;
                 let vp = cx
                     .background_executor()
                     .spawn(async move { ipc.ui_viewport(5.0, 480) })
@@ -456,12 +468,20 @@ impl ProbeBenchApp {
                     Ok(val) => {
                         this.daemon_online = true;
                         this.load_error = None;
+                        if !this.has_synced_daemon {
+                            this.snapshot.waveforms.clear();
+                            this.snapshot.logic_transitions.clear();
+                            this.snapshot.protocol_frames.clear();
+                            this.snapshot.annotations.clear();
+                            this.snapshot.action_log.clear();
+                            this.has_synced_daemon = true;
+                        }
                         this.apply_ui_snapshot(&val);
                         if let Ok(vp_val) = res.1 {
                             this.apply_ui_viewport(&vp_val);
                         }
                         if let Ok(doc_val) = res.2 {
-                            if let Ok(parsed_doc) = serde_json::from_value(doc_val) {
+                            if let Some(parsed_doc) = parse_doctor_value(&doc_val) {
                                 this.snapshot.doctor = parsed_doc;
                             }
                         }
@@ -478,26 +498,6 @@ impl ProbeBenchApp {
     }
 
     fn apply_ui_snapshot(&mut self, val: &serde_json::Value) {
-        // The daemon answered this call, so the IPC endpoint is reachable: replace the
-        // demo doctor's hardcoded "not reachable" row with the real socket/workspace.
-        if let Some(check) = self
-            .snapshot
-            .doctor
-            .checks
-            .iter_mut()
-            .find(|c| c.name == "embd.ipc_socket")
-        {
-            check.status = "ok".into();
-            check.detail = format!(
-                "connected to {} (workspace {})",
-                self.ipc.socket_path().display(),
-                self.snapshot.state.workspace_path
-            );
-            check.remediation = None;
-        }
-        if self.snapshot.doctor.checks.iter().all(|c| c.status == "ok") {
-            self.snapshot.doctor.overall = "ok".into();
-        }
         if let Some(now) = val.get("now_ns").and_then(|v| v.as_i64()) {
             self.last_now_ns = now;
         }
@@ -687,8 +687,8 @@ impl ProbeBenchApp {
                     }
                 }
             }
-            if !parsed_wfs.is_empty() {
-                if !parsed_wfs.contains_key(&self.scope_key) {
+            if self.daemon_online || !parsed_wfs.is_empty() {
+                if !parsed_wfs.is_empty() && !parsed_wfs.contains_key(&self.scope_key) {
                     if let Some(first_key) = parsed_wfs.keys().next() {
                         self.scope_key = first_key.clone();
                     }
@@ -697,19 +697,17 @@ impl ProbeBenchApp {
             }
         }
         if let Some(dig) = val.get("digital").and_then(|v| v.as_array()) {
-            if !dig.is_empty() {
-                let transitions: Vec<LogicTransition> = dig
-                    .iter()
-                    .filter_map(|d| {
-                        Some(LogicTransition {
-                            ts_ns: d.get("ts_ns")?.as_i64()?,
-                            mask: d.get("mask")?.as_u64()? as u32,
-                        })
+            let transitions: Vec<LogicTransition> = dig
+                .iter()
+                .filter_map(|d| {
+                    Some(LogicTransition {
+                        ts_ns: d.get("ts_ns")?.as_i64()?,
+                        mask: d.get("mask")?.as_u64()? as u32,
                     })
-                    .collect();
-                if !transitions.is_empty() {
-                    self.snapshot.logic_transitions = transitions;
-                }
+                })
+                .collect();
+            if self.daemon_online || !transitions.is_empty() {
+                self.snapshot.logic_transitions = transitions;
             }
         }
         self.parse_protocol_frames(val.get("protocol_frames"));
@@ -733,7 +731,7 @@ impl ProbeBenchApp {
 
     fn parse_protocol_frames(&mut self, val: Option<&serde_json::Value>) {
         if let Some(frames) = val.and_then(|v| v.as_array()) {
-            if !frames.is_empty() {
+            if self.daemon_online || !frames.is_empty() {
                 let parsed: Vec<ProtocolFrame> = frames
                     .iter()
                     .map(|f| {
@@ -758,16 +756,33 @@ impl ProbeBenchApp {
     }
 
     pub fn toggle_human_lock(&mut self, cx: &mut Context<Self>) {
-        let next = !self.snapshot.state.human_lock;
+        let prev = self.snapshot.state.human_lock;
+        let prev_rev = self.snapshot.state.state_rev;
+        let next = !prev;
         self.snapshot.state.human_lock = next;
         self.snapshot.state.state_rev += 1;
+        if !self.daemon_online {
+            cx.notify();
+            return;
+        }
         let action = if next { "lock" } else { "unlock" };
         let ipc = self.ipc.clone();
-        cx.spawn(async move |_this, cx| {
-            let _ = cx
+        cx.spawn(async move |this, cx| {
+            let res = cx
                 .background_executor()
                 .spawn(async move { ipc.control(action, None, json!({})) })
                 .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => this.refresh_from_daemon(cx),
+                    Err(e) => {
+                        this.snapshot.state.human_lock = prev;
+                        this.snapshot.state.state_rev = prev_rev;
+                        this.act_error = Some((format!("{:?}", e.code), e.detail, e.recovery_hint));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -776,25 +791,45 @@ impl ProbeBenchApp {
     pub fn toggle_port_pause(&mut self, device_id: String, port_id: String, cx: &mut Context<Self>) {
         let ep = format!("{device_id}.{port_id}");
         let mut was_paused = false;
+        let mut prev_intent: Option<String> = None;
         for p in &mut self.snapshot.state.ports {
             if p.endpoint_id == ep {
                 was_paused = p.admin_intent == "paused_by_human";
+                prev_intent = Some(p.admin_intent.clone());
                 p.admin_intent = if was_paused {
-                    "active".into()
+                    "auto".into()
                 } else {
                     "paused_by_human".into()
                 };
             }
         }
+        if !self.daemon_online {
+            cx.notify();
+            return;
+        }
         let action = if was_paused { "resume" } else { "pause" };
         let ipc = self.ipc.clone();
-        cx.spawn(async move |_this, cx| {
-            let _ = cx
+        cx.spawn(async move |this, cx| {
+            let res = cx
                 .background_executor()
                 .spawn(async move {
                     ipc.control(action, Some(device_id), json!({ "port_id": port_id }))
                 })
                 .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => this.refresh_from_daemon(cx),
+                    Err(e) => {
+                        if let Some(prev) = prev_intent {
+                            if let Some(p) = this.snapshot.state.ports.iter_mut().find(|p| p.endpoint_id == ep) {
+                                p.admin_intent = prev;
+                            }
+                        }
+                        this.load_error = Some(format!("port {action} failed: {}", e.detail));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -909,28 +944,56 @@ impl ProbeBenchApp {
         cx.notify();
     }
 
+    /// Dynamic spectrum channels derived from active waveforms (with offline demo fallback).
+    pub fn spectrum_channels(&self) -> Vec<(String, String, String)> {
+        if !self.snapshot.waveforms.is_empty() {
+            return self
+                .snapshot
+                .waveforms
+                .keys()
+                .filter_map(|k| {
+                    let (ep, ch) = k.split_once(':')?;
+                    let rate = self
+                        .snapshot
+                        .devices
+                        .iter()
+                        .flat_map(|d| d.ports.iter().map(move |p| (format!("{}.{}", d.id, p.port_id), p)))
+                        .find(|(full_ep, _)| full_ep == ep)
+                        .and_then(|(_, p)| p.nominal_hz)
+                        .map(|hz| {
+                            if hz >= 1000 {
+                                format!("{}kHz", hz / 1000)
+                            } else {
+                                format!("{hz}Hz")
+                            }
+                        })
+                        .unwrap_or_else(|| "live".into());
+                    Some((ep.to_string(), ch.to_string(), rate))
+                })
+                .collect();
+        }
+        if !self.daemon_online {
+            return vec![
+                ("stm32_l431.rtt".into(), "g_adc_raw".into(), "10kHz".into()),
+                ("stm32_l431.rtt".into(), "g_curr_q".into(), "10kHz".into()),
+                ("esp32_s31.usb_jtag_cdc".into(), "vbus_v".into(), "1kHz".into()),
+            ];
+        }
+        Vec::new()
+    }
+
     pub fn run_spectrum(&mut self, cx: &mut Context<Self>) {
-        let fs = if self.spec_chan_idx == 2 {
-            1_000.0
-        } else {
-            10_000.0
-        };
-        let local_report = compute_local_spectrum(
-            fs,
-            self.snapshot.signal_config,
-            &self.spec_filter_kind,
-            self.spec_cutoff_hz,
-            self.spec_q,
-            self.spec_top_n,
-        );
-        self.snapshot.spectrum = local_report;
+        let chans = self.spectrum_channels();
+        if !chans.is_empty() && self.spec_chan_idx >= chans.len() {
+            self.spec_chan_idx = 0;
+        }
         self.spec_error = None;
 
         if self.daemon_online {
-            let (ep, ch) = match self.spec_chan_idx {
-                1 => ("stm32_l431.rtt", "g_curr_q"),
-                2 => ("esp32_s31.usb_jtag_cdc", "vbus_v"),
-                _ => ("stm32_l431.rtt", "g_adc_raw"),
+            let Some((ep, ch, _)) = chans.get(self.spec_chan_idx).cloned() else {
+                self.spec_error = Some("no active analog channels in embd ring".into());
+                cx.notify();
+                return;
             };
             let filter = if self.spec_filter_kind == "none" {
                 None
@@ -947,14 +1010,16 @@ impl ProbeBenchApp {
             cx.spawn(async move |this, cx| {
                 let res = cx
                     .background_executor()
-                    .spawn(async move { ipc.spectrum(ep.into(), ch.into(), top_n, filter) })
+                    .spawn(async move { ipc.spectrum(ep, ch, top_n, filter) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.spec_loading = false;
                     match res {
                         Ok(val) => {
-                            if let Ok(parsed) = serde_json::from_value(val) {
+                            if let Some(parsed) = parse_spectrum_value(&val) {
                                 this.snapshot.spectrum = parsed;
+                            } else {
+                                this.spec_error = Some("failed to parse spectrum report from embd".into());
                             }
                         }
                         Err(e) => {
@@ -965,6 +1030,20 @@ impl ProbeBenchApp {
                 });
             })
             .detach();
+        } else {
+            let fs = if self.spec_chan_idx == 2 {
+                1_000.0
+            } else {
+                10_000.0
+            };
+            self.snapshot.spectrum = compute_local_spectrum(
+                fs,
+                self.snapshot.signal_config,
+                &self.spec_filter_kind,
+                self.spec_cutoff_hz,
+                self.spec_q,
+                self.spec_top_n,
+            );
         }
         cx.notify();
     }
@@ -1026,6 +1105,71 @@ impl ProbeBenchApp {
         self.logic_selected_frame_id = None;
         self.logic_show_import = false;
         self.logic_status_msg = Some(format!("imported {}", self.logic_import_fmt));
+        cx.notify();
+    }
+
+    pub fn export_sql_table(&mut self, table: &str, format: &str, cx: &mut Context<Self>) {
+        if !self.daemon_online {
+            self.sql_export_notice = Some("export requires embd online".into());
+            cx.notify();
+            return;
+        }
+        let tbl = table.to_string();
+        let fmt = format.to_string();
+        self.sql_export_notice = Some(format!("exporting {tbl}.{fmt}..."));
+        let ipc = self.ipc.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    ipc.control("export", None, json!({ "table": tbl, "format": fmt }))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(v) => {
+                        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("exports/");
+                        let rows = v.get("rows").and_then(|x| x.as_u64()).unwrap_or(0);
+                        this.sql_export_notice = Some(format!("exported {rows}r -> {path}"));
+                    }
+                    Err(e) => {
+                        this.sql_export_notice = Some(format!("export err {:?}: {}", e.code, e.detail));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn scan_config_devices(&mut self, cx: &mut Context<Self>) {
+        if !self.daemon_online {
+            self.cfg_scan_result = Some("embd offline — cannot run live USB scan".into());
+            cx.notify();
+            return;
+        }
+        self.cfg_scan_result = Some("scanning via embd...".into());
+        let ipc = self.ipc.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ipc.control("scan", None, json!({})) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(v) => {
+                        this.cfg_scan_result =
+                            Some(serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()));
+                    }
+                    Err(e) => {
+                        this.cfg_scan_result = Some(format!("scan err {:?}: {}", e.code, e.detail));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1164,7 +1308,7 @@ impl ProbeBenchApp {
         self.rec_state.used_disk_gb = ((self.rec_state.used_disk_gb + 0.02) * 100.0).round() / 100.0;
         self.rec_state.segments.insert(0, seg);
         self.selected_seg_id = id;
-        self.storage_notice = Some(format!("saved {file}"));
+        self.storage_notice = Some(format!("preview {file} (local UI only; use 5:sql export for real files)"));
         cx.notify();
     }
 
@@ -1422,6 +1566,19 @@ impl ProbeBenchApp {
         }
 
         if let Some(field) = self.active_input {
+            if (mods.control || mods.platform) && key == "v" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if let Some((buf, is_multi)) = self.active_input_mut() {
+                        if is_multi {
+                            buf.push_str(&text);
+                        } else {
+                            buf.push_str(&text.replace(['\r', '\n'], " "));
+                        }
+                    }
+                    cx.notify();
+                }
+                return;
+            }
             if key == "backspace" {
                 if let Some((buf, _)) = self.active_input_mut() {
                     buf.pop();
@@ -1582,7 +1739,7 @@ impl Render for ProbeBenchApp {
                         this.active_tab = TabId::Observe;
                         cx.notify();
                     }))
-                    .child("embeddedbench"),
+                    .child("probebench"),
             )
             .child(nav_row)
             .child(

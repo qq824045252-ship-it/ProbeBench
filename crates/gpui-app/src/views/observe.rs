@@ -413,7 +413,7 @@ pub fn render_observe(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> i
         ));
     }
 
-    let trace_len = trace.len();
+    let trace_ts: Vec<i64> = trace.iter().map(|p| p.ts_ns).collect();
     let scope_cell = app.scope_bounds.clone();
     let scope_plot = render_scope_plot(
         trace,
@@ -421,13 +421,31 @@ pub fn render_observe(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> i
         app.scope_hover_idx,
         scope_cell.clone(),
         cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
-            if trace_len < 2 {
+            if trace_ts.len() < 2 {
                 return;
             }
             let b = scope_cell.get();
             let w = f32::from(b.size.width).max(1.0);
             let frac = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
-            let idx = (frac * (trace_len - 1) as f32).round() as usize;
+            let t0 = trace_ts[0];
+            let dur = trace_ts[trace_ts.len() - 1] - t0;
+            let idx = if dur > 0 {
+                let target_ts = t0 + (frac as f64 * dur as f64).round() as i64;
+                match trace_ts.binary_search(&target_ts) {
+                    Ok(i) => i,
+                    Err(i) if i == 0 => 0,
+                    Err(i) if i >= trace_ts.len() => trace_ts.len() - 1,
+                    Err(i) => {
+                        if (target_ts - trace_ts[i - 1]).abs() <= (trace_ts[i] - target_ts).abs() {
+                            i - 1
+                        } else {
+                            i
+                        }
+                    }
+                }
+            } else {
+                (frac * (trace_ts.len() - 1) as f32).round() as usize
+            };
             if this.scope_hover_idx != Some(idx) {
                 this.scope_hover_idx = Some(idx);
                 cx.notify();

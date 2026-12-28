@@ -1914,7 +1914,8 @@ impl WorkspaceRuntime {
         let digital_map = self.store.meta().list_digital_signal_map().unwrap_or_default();
         let annotations = self.store.meta().list_annotations().unwrap_or_default();
         let action_rows = self.store.meta().list_action_log().unwrap_or_default();
-        let recent_actions: Vec<_> = action_rows.into_iter().rev().take(50).collect();
+        let act_skip = action_rows.len().saturating_sub(50);
+        let recent_actions: Vec<_> = action_rows.into_iter().skip(act_skip).collect();
         let protocol_frames = self
             .store
             .meta()
@@ -1955,73 +1956,91 @@ impl WorkspaceRuntime {
     /// pairs so high-rate streams preserve peaks without saturating IPC.
     pub fn ui_viewport(&self, window_sec: f64, max_points: usize) -> Value {
         let now_ns = self.clock.now_ns();
-        let window_ns = (window_sec.clamp(0.05, 300.0) * 1e9) as i64;
+        let safe_window_sec = if window_sec.is_finite() {
+            window_sec.clamp(0.05, 300.0)
+        } else {
+            5.0
+        };
+        let window_ns = (safe_window_sec * 1e9) as i64;
         let max_pts = max_points.clamp(64, 2000);
         let state_rev = self.state.state_rev();
 
-        let (waveforms, digital, logs) = {
+        // Keep ring mutex hold minimal: copy raw slices only, then downsample & serialize outside.
+        let (raw_series, dig_all, log_all) = {
             let ring = self.ring.lock().unwrap();
-            let mut wf_map = serde_json::Map::new();
-            for (ep, ch) in ring.all_series_keys() {
-                let raw = ring.recent_samples(&ep, &ch, window_ns, now_ns);
-                let pts: Vec<Value> = if raw.len() <= max_pts {
-                    raw.into_iter()
-                        .map(|p| json!({"ts_ns": p.ts_ns, "value": p.value}))
-                        .collect()
-                } else {
-                    let buckets = (max_pts / 2).max(1);
-                    let stride = (raw.len() as f64 / buckets as f64).max(1.0);
-                    let mut out = Vec::with_capacity(buckets * 2);
-                    for b in 0..buckets {
-                        let lo = (b as f64 * stride) as usize;
-                        let hi = (((b + 1) as f64 * stride) as usize).min(raw.len());
-                        if lo >= hi {
-                            continue;
+            let series: Vec<(String, Vec<_>)> = ring
+                .all_series_keys()
+                .into_iter()
+                .map(|(ep, ch)| {
+                    let samples = ring.recent_samples(&ep, &ch, window_ns, now_ns);
+                    (format!("{ep}:{ch}"), samples)
+                })
+                .collect();
+            let dig = ring.recent_digital(window_ns, now_ns);
+            let logs = ring.recent_logs(window_ns, now_ns);
+            (series, dig, logs)
+        };
+
+        let mut wf_map = serde_json::Map::new();
+        for (key, raw_all) in raw_series {
+            let raw: Vec<_> = raw_all
+                .into_iter()
+                .filter(|p| p.value.is_finite())
+                .collect();
+            let pts: Vec<Value> = if raw.len() <= max_pts {
+                raw.into_iter()
+                    .map(|p| json!({"ts_ns": p.ts_ns, "value": p.value}))
+                    .collect()
+            } else {
+                let buckets = (max_pts / 2).max(1);
+                let stride = (raw.len() as f64 / buckets as f64).max(1.0);
+                let mut out = Vec::with_capacity(buckets * 2);
+                for b in 0..buckets {
+                    let lo = (b as f64 * stride) as usize;
+                    let hi = (((b + 1) as f64 * stride) as usize).min(raw.len());
+                    if lo >= hi {
+                        continue;
+                    }
+                    let slice = &raw[lo..hi];
+                    let mut min_p = &slice[0];
+                    let mut max_p = &slice[0];
+                    for p in slice.iter().skip(1) {
+                        if p.value < min_p.value {
+                            min_p = p;
                         }
-                        let slice = &raw[lo..hi];
-                        let mut min_p = &slice[0];
-                        let mut max_p = &slice[0];
-                        for p in slice.iter().skip(1) {
-                            if p.value < min_p.value {
-                                min_p = p;
-                            }
-                            if p.value > max_p.value {
-                                max_p = p;
-                            }
-                        }
-                        if min_p.ts_ns <= max_p.ts_ns {
-                            out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
-                            if max_p.ts_ns != min_p.ts_ns {
-                                out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
-                            }
-                        } else {
-                            out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
-                            out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
+                        if p.value > max_p.value {
+                            max_p = p;
                         }
                     }
-                    out
-                };
-                wf_map.insert(format!("{ep}:{ch}"), Value::Array(pts));
-            }
+                    if min_p.ts_ns <= max_p.ts_ns {
+                        out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
+                        if max_p.ts_ns != min_p.ts_ns {
+                            out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
+                        }
+                    } else {
+                        out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
+                        out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
+                    }
+                }
+                out
+            };
+            wf_map.insert(key, Value::Array(pts));
+        }
+        let waveforms = Value::Object(wf_map);
 
-            let dig_all = ring.recent_digital(window_ns, now_ns);
-            let dig_skip = dig_all.len().saturating_sub(2048);
-            let digital: Vec<Value> = dig_all
-                .into_iter()
-                .skip(dig_skip)
-                .map(|d| json!({"ts_ns": d.ts_ns, "mask": d.mask as u32}))
-                .collect();
+        let dig_skip = dig_all.len().saturating_sub(2048);
+        let digital: Vec<Value> = dig_all
+            .into_iter()
+            .skip(dig_skip)
+            .map(|d| json!({"ts_ns": d.ts_ns, "mask": d.mask as u32}))
+            .collect();
 
-            let log_all = ring.recent_logs(window_ns, now_ns);
-            let log_skip = log_all.len().saturating_sub(200);
-            let logs: Vec<Value> = log_all
-                .into_iter()
-                .skip(log_skip)
-                .map(|l| json!({"ts_ns": l.ts_ns, "endpoint_id": l.endpoint_id, "text": l.text}))
-                .collect();
-
-            (Value::Object(wf_map), digital, logs)
-        };
+        let log_skip = log_all.len().saturating_sub(200);
+        let logs: Vec<Value> = log_all
+            .into_iter()
+            .skip(log_skip)
+            .map(|l| json!({"ts_ns": l.ts_ns, "endpoint_id": l.endpoint_id, "text": l.text}))
+            .collect();
 
         let protocol_frames = self
             .store

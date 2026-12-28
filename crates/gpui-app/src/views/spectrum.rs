@@ -7,21 +7,29 @@ use gpui::{
     StatefulInteractiveElement, Styled,
 };
 
-const CHANNELS: [(&str, &str, &str); 3] = [
-    ("stm32_l431.rtt", "g_adc_raw", "10kHz"),
-    ("stm32_l431.rtt", "g_curr_q", "10kHz"),
-    ("esp32_s31.usb_jtag_cdc", "vbus_v", "1kHz"),
-];
-
 pub fn render_spectrum(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> impl IntoElement {
     let report = &app.snapshot.spectrum;
     let sim = app.snapshot.signal_config;
-    let (_, cur_ch, _) = CHANNELS[app.spec_chan_idx.min(2)];
+    let channels = app.spectrum_channels();
+    let cur_ch = channels
+        .get(app.spec_chan_idx)
+        .or_else(|| channels.first())
+        .map(|(_, ch, _)| ch.as_str())
+        .unwrap_or("none");
 
     // Pane 1: Channels
     let mut ch_list = div().px(px(8.0)).pb(px(6.0)).flex().flex_col().gap(px(2.0));
-    for (idx, (_, ch, rate)) in CHANNELS.iter().enumerate() {
+    if channels.is_empty() {
+        ch_list = ch_list.child(
+            div()
+                .py(px(4.0))
+                .text_color(theme::fg_dim())
+                .child("no active analog channels"),
+        );
+    }
+    for (idx, (_, ch, rate)) in channels.iter().enumerate() {
         let active = idx == app.spec_chan_idx;
+        let rate_str = rate.clone();
         ch_list = ch_list.child(
             div()
                 .id(SharedString::from(format!("spec-ch-{idx}")))
@@ -41,7 +49,6 @@ pub fn render_spectrum(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> 
                 .hover(|s| if active { s } else { s.bg(theme::bg_hover_alt()) })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.spec_chan_idx = idx;
-                    this.spec_cutoff_hz = if idx == 2 { 200.0 } else { 1500.0 };
                     this.spec_hover_idx = None;
                     this.run_spectrum(cx);
                 }))
@@ -53,7 +60,7 @@ pub fn render_spectrum(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> 
                         } else {
                             theme::fg_dim()
                         })
-                        .child(*rate),
+                        .child(rate_str),
                 ),
         );
     }

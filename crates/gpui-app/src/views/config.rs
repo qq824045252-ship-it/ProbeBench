@@ -108,10 +108,7 @@ pub fn render_config(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> im
                     "[scan]",
                     false,
                     cx.listener(|this, _, _, cx| {
-                        this.cfg_scan_result = Some(
-                            "[\n  {\"port\": \"/dev/ttyACM0\", \"desc\": \"DAPLink CMSIS-DAP\"},\n  {\"port\": \"/dev/ttyACM1\", \"desc\": \"ESP32-S3 USB-JTAG\"},\n  {\"driver\": \"fx2lafw\", \"desc\": \"WeAct 24MHz 8ch\"}\n]".into(),
-                        );
-                        cx.notify();
+                        this.scan_config_devices(cx);
                     }),
                 ))
                 .into_any_element(),

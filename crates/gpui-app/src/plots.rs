@@ -16,12 +16,15 @@ pub fn render_scope_plot(
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     on_hover: impl Fn(&MouseMoveEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Div {
-    let (min_val, max_val, total_ms) = if trace.is_empty() {
-        (-1.0, 1.0, 0.0)
+    let (min_val, max_val, t0_ns, dur_ns, total_ms) = if trace.is_empty() {
+        (-1.0, 1.0, 0_i64, 0_i64, 0.0)
     } else {
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         for p in &trace {
+            if !p.value.is_finite() {
+                continue;
+            }
             if p.value < mn {
                 mn = p.value;
             }
@@ -29,12 +32,14 @@ pub fn render_scope_plot(
                 mx = p.value;
             }
         }
-        let dur = if trace.len() > 1 {
-            (trace.last().unwrap().ts_ns - trace[0].ts_ns) as f64 / 1e6
-        } else {
-            0.0
-        };
-        (mn, mx, dur)
+        if !mn.is_finite() || !mx.is_finite() {
+            mn = -1.0;
+            mx = 1.0;
+        }
+        let t0 = trace[0].ts_ns;
+        let t_end = trace.last().map(|p| p.ts_ns).unwrap_or(t0);
+        let d_ns = (t_end - t0).max(0);
+        (mn, mx, t0, d_ns, d_ns as f64 / 1e6)
     };
     let span = (max_val - min_val).max(1e-4);
 
@@ -70,33 +75,52 @@ pub fn render_scope_plot(
                 ));
             }
 
-            // Waveform polyline
+            // Waveform polyline (mapped by timestamp when dur_ns > 0)
             if trace_paint.len() >= 2 {
                 let mut builder = PathBuilder::stroke(px(1.5));
                 let last_i = (trace_paint.len() - 1) as f32;
+                let mut started = false;
                 for (i, p) in trace_paint.iter().enumerate() {
-                    let x = ox + (i as f32 / last_i) * w;
-                    let norm = ((p.value - min_val) / span) as f32;
+                    if !p.value.is_finite() {
+                        continue;
+                    }
+                    let frac = if dur_ns > 0 {
+                        ((p.ts_ns - t0_ns) as f64 / dur_ns as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        i as f32 / last_i
+                    };
+                    let x = ox + frac * w;
+                    let norm = ((p.value - min_val) / span).clamp(0.0, 1.0) as f32;
                     let y = oy + (1.0 - norm) * (h - 8.0) + 4.0;
-                    if i == 0 {
+                    if !started {
                         builder.move_to(point(px(x), px(y)));
+                        started = true;
                     } else {
                         builder.line_to(point(px(x), px(y)));
                     }
                 }
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, theme::green());
+                if started {
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, theme::green());
+                    }
                 }
             }
 
             // Hover crosshair
             if let Some(idx) = hover_idx {
-                if trace_paint.len() > 1 {
-                    let cx_pos = ox + (idx as f32 / (trace_paint.len() - 1) as f32) * w;
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(cx_pos), px(oy)), size(px(1.0), px(h))),
-                        theme::fg(),
-                    ));
+                if let Some(pt) = trace_paint.get(idx) {
+                    if trace_paint.len() > 1 {
+                        let frac = if dur_ns > 0 {
+                            ((pt.ts_ns - t0_ns) as f64 / dur_ns as f64).clamp(0.0, 1.0) as f32
+                        } else {
+                            idx as f32 / (trace_paint.len() - 1) as f32
+                        };
+                        let cx_pos = ox + frac * w;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(cx_pos), px(oy)), size(px(1.0), px(h))),
+                            theme::fg(),
+                        ));
+                    }
                 }
             }
         },
@@ -337,8 +361,8 @@ pub fn render_psd_plot(
                         .justify_between()
                         .items_end()
                         .text_color(theme::fg_dim())
-                        .child("0dB")
-                        .child("-60dB")
+                        .child("+10dB")
+                        .child("-55dB")
                         .child("-120dB"),
                 )
                 .child(plot_box),
@@ -415,14 +439,21 @@ pub fn render_logic_plot(
                 let y_low = row_bot - pad;
 
                 let mut builder = PathBuilder::stroke(px(1.5));
-                let mut prev_lvl = (tr_paint[0].mask >> *bit) & 1;
+                let bit_lvl = |mask: u32, b: u8| -> u32 {
+                    if b < 32 {
+                        (mask >> b) & 1
+                    } else {
+                        0
+                    }
+                };
+                let mut prev_lvl = bit_lvl(tr_paint[0].mask, *bit);
                 builder.move_to(point(px(ox), px(if prev_lvl == 1 { y_high } else { y_low })));
 
                 for tr in tr_paint.iter().skip(1) {
                     if tr.ts_ns as f64 > view_end {
                         break;
                     }
-                    let lvl = (tr.mask >> *bit) & 1;
+                    let lvl = bit_lvl(tr.mask, *bit);
                     let x = ox + (((tr.ts_ns - t_min) as f64 / span) as f32) * w;
                     if lvl != prev_lvl {
                         builder.line_to(point(px(x), px(if prev_lvl == 1 { y_high } else { y_low })));
@@ -447,13 +478,15 @@ pub fn render_logic_plot(
                 }
             }
 
-            // Hover crosshair
+            // Hover crosshair (clipped to visible window)
             if let Some(ht) = hover_time_ns {
-                let hx = ox + (((ht - t_min as f64) / span) as f32) * w;
-                window.paint_quad(fill(
-                    Bounds::new(point(px(hx), px(oy)), size(px(1.0), px(h))),
-                    theme::amber(),
-                ));
+                if ht >= t_min as f64 && ht <= view_end {
+                    let hx = ox + (((ht - t_min as f64) / span) as f32) * w;
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(hx), px(oy)), size(px(1.0), px(h))),
+                        theme::amber(),
+                    ));
+                }
             }
         },
     )

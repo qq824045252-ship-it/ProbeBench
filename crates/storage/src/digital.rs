@@ -216,14 +216,14 @@ pub fn parse_vcd(
                     let mapped = if let Some(map) = channel_map {
                         lookup_bit(map, &name)
                     } else {
-                        let b = if next_bit < 64 {
+                        
+                        if next_bit < 64 {
                             let b = next_bit;
                             next_bit += 1;
                             Some(b)
                         } else {
                             None
-                        };
-                        b
+                        }
                     };
                     if let Some(bit) = mapped {
                         if bit < 64 {

@@ -387,11 +387,8 @@ fn cli_spectrum_queries_live_daemon() {
 fn offline_spectrum_falls_back_to_spt_with_dynamic_channel() {
     let dir = tempfile::tempdir().unwrap();
     let pty = PtyPair::new().unwrap();
-    let toml = format!(
-        "{}{}",
-        recording_header(),
-        format!(
-            r#"
+    let device_toml = format!(
+        r#"
 [[device]]
 id = "dev"
 alias = "Offline KV"
@@ -405,9 +402,9 @@ framing = {{ mode = "line" }}
 parser = "kv"
 channels = 1
 "#,
-            pty.slave_path_string()
-        )
+        pty.slave_path_string()
     );
+    let toml = format!("{}{device_toml}", recording_header());
     let ws = dir.path().join("workspace.toml");
     std::fs::write(&ws, &toml).unwrap();
     {

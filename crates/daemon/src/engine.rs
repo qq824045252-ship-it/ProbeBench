@@ -2465,7 +2465,7 @@ impl WorkspaceRuntime {
                     .filter(|s| s.device_id == *dev_id && s.bank_id == *bank_id as i64)
                 {
                     let bit = sig.bit_index;
-                    if bit < 0 || bit >= 64 {
+                    if !(0..64).contains(&bit) {
                         continue;
                     }
                     let mut prev = (recs[0].mask >> bit) & 1;
@@ -2948,7 +2948,7 @@ impl WorkspaceRuntime {
                     "Install sigrok-cli or set `[logic_capture] binary = \"<path>\"`.",
                 ));
             }
-            let duration_ms = lc.duration_ms.unwrap_or_else(|| match action {
+            let duration_ms = lc.duration_ms.unwrap_or(match action {
                 "tx" | "repl_exec" => 700,
                 // A reset restarts the MCU; give the firmware time to boot and
                 // emit at least two PA2 SYNC anchors before closing the capture.

@@ -900,13 +900,10 @@ fn control_capture_logic_is_read_only_and_syncs_pa2() {
     let script = fake_sigrok_script(dir.path(), &fixture);
     // Sync-named channel D1 (not bit 7) to prove name-based selection.
     let toml = format!(
-        "{}{}{}",
+        "{}{}\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
         recording_header(),
         uart_device_toml("dev", &pty.slave_path_string()),
-        format!(
-            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
-            script.display()
-        )
+        script.display()
     );
     let ws = dir.path().join("workspace.toml");
     std::fs::write(&ws, toml).unwrap();
@@ -970,13 +967,10 @@ fn capture_logic_auto_extends_when_sync_anchors_insufficient() {
     std::fs::write(&good, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
     let script = scripted_sigrok(dir.path(), &[no_sync, good]);
     let toml = format!(
-        "{}{}{}",
+        "{}{}\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
         recording_header(),
         uart_device_toml("dev", &pty.slave_path_string()),
-        format!(
-            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\n",
-            script.display()
-        )
+        script.display()
     );
     let ws = dir.path().join("workspace.toml");
     std::fs::write(&ws, toml).unwrap();
@@ -1012,13 +1006,10 @@ fn logic_watch_auto_captures_fresh_edges_and_yields_to_explicit_capture() {
     std::fs::write(&fixture, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
     let script = fake_sigrok_script(dir.path(), &fixture);
     let toml = format!(
-        "{}{}{}",
+        "{}{}\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
         recording_header(),
         uart_device_toml("dev", &pty.slave_path_string()),
-        format!(
-            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
-            script.display()
-        )
+        script.display()
     );
     let ws = dir.path().join("workspace.toml");
     std::fs::write(&ws, toml).unwrap();
@@ -1087,13 +1078,10 @@ fn observe_reports_history_hint_after_restart_and_watch_status() {
     std::fs::write(&fixture, sync_vcd(900_000.0, 1.0, &anchors)).unwrap();
     let script = fake_sigrok_script(dir.path(), &fixture);
     let toml = format!(
-        "{}{}{}",
+        "{}{}\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
         recording_header(),
         uart_device_toml("dev", &pty.slave_path_string()),
-        format!(
-            "\n[logic_capture]\nbackend = \"sigrok-cli\"\nbinary = \"{}\"\ndriver = \"fx2lafw\"\nsample_rate_hz = 1000000\nchannels = \"D0=TXD,D1=SYNC\"\nduration_ms = 40\nauto_capture_interval_ms = 20\n",
-            script.display()
-        )
+        script.display()
     );
     let ws = dir.path().join("workspace.toml");
     std::fs::write(&ws, &toml).unwrap();

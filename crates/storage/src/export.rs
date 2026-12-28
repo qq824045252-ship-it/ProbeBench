@@ -152,7 +152,7 @@ pub fn export_table<W: Write>(
                         ))?;
                     }
                     rows += 1;
-                    Ok(truncated == false)
+                    Ok(!truncated)
                 });
                 res?;
                 if truncated {
@@ -212,7 +212,7 @@ pub fn export_table<W: Write>(
                         ))?;
                     }
                     rows += 1;
-                    Ok(truncated == false)
+                    Ok(!truncated)
                 });
                 res?;
                 if truncated {

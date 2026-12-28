@@ -112,7 +112,7 @@ pub fn write_events_parquet(path: &Path, events: &[RawEvent]) -> Result<u64, Ben
     write_batch(path, schema, &batch)
 }
 
-fn column_str<'a>(batch: &'a RecordBatch, idx: usize) -> Result<&'a StringArray, BenchError> {
+fn column_str(batch: &RecordBatch, idx: usize) -> Result<&StringArray, BenchError> {
     batch
         .column(idx)
         .as_any()

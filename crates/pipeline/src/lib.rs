@@ -88,7 +88,7 @@ pub fn parse_justfloat_frame(frame: &[u8], expected_channels: usize) -> Option<V
         return None;
     }
     let mut out = Vec::with_capacity(expected_channels);
-    for chunk in frame.chunks_exact(4) {
+    for chunk in frame.as_chunks::<4>().0 {
         let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if !val.is_finite() {
             return None;

@@ -229,10 +229,12 @@ fn corrupt_hot_tail_suffix_is_truncated_without_losing_valid_records() {
 #[test]
 fn full_mode_stops_at_disk_floor_and_records_gap() {
     let dir = tempdir().unwrap();
-    let mut cfg = SptConfig::default();
-    cfg.mode = RecordingMode::Full;
     // An impossibly high free-space floor guarantees the stop path triggers.
-    cfg.disk_free_floor_gb = 1.0e12;
+    let cfg = SptConfig {
+        mode: RecordingMode::Full,
+        disk_free_floor_gb: 1.0e12,
+        ..Default::default()
+    };
     let store = SptStore::open(dir.path().join("full.spt"), cfg).unwrap();
     let samples: Vec<SamplePoint> = (0..10i64)
         .map(|i| sample("dev.uart", "ch0", i * 1000, i as f64))
@@ -248,10 +250,12 @@ fn full_mode_stops_at_disk_floor_and_records_gap() {
 #[test]
 fn ring_mode_evicts_whole_oldest_segments() {
     let dir = tempdir().unwrap();
-    let mut cfg = SptConfig::default();
-    cfg.mode = RecordingMode::Ring;
-    cfg.ring_max_gb = 0.000001; // ~1 KiB cap -> oldest segment evicted after 2nd flush
-    cfg.ring_max_minutes = 60;
+    let cfg = SptConfig {
+        mode: RecordingMode::Ring,
+        ring_max_gb: 0.000001, // ~1 KiB cap -> oldest segment evicted after 2nd flush
+        ring_max_minutes: 60,
+        ..Default::default()
+    };
     let store = SptStore::open(dir.path().join("ring.spt"), cfg).unwrap();
 
     for batch in 0..3i64 {
@@ -269,9 +273,11 @@ fn ring_mode_evicts_whole_oldest_segments() {
 #[test]
 fn stress_200k_samples_flush_and_query() {
     let dir = tempdir().unwrap();
-    let mut cfg = SptConfig::default();
-    cfg.sample_flush_threshold = 1_000_000;
-    cfg.max_pending_span_ns = i64::MAX;
+    let cfg = SptConfig {
+        sample_flush_threshold: 1_000_000,
+        max_pending_span_ns: i64::MAX,
+        ..Default::default()
+    };
     let store = SptStore::open(dir.path().join("stress.spt"), cfg).unwrap();
     let mut samples = Vec::with_capacity(200_000);
     for i in 0..200_000i64 {

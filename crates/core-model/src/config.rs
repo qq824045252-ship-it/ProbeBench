@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+#[derive(Default)]
 pub struct WorkspaceConfig {
     pub recording: RecordingConfig,
     #[serde(rename = "device")]
@@ -16,15 +17,6 @@ pub struct WorkspaceConfig {
     pub logic_capture: Option<LogicCaptureConfig>,
 }
 
-impl Default for WorkspaceConfig {
-    fn default() -> Self {
-        Self {
-            recording: RecordingConfig::default(),
-            devices: Vec::new(),
-            logic_capture: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -136,7 +128,7 @@ impl PortConfig {
 
     pub fn channel_count(&self) -> usize {
         self.channels
-            .or_else(|| {
+            .or({
                 if self.watch_symbols.is_empty() {
                     None
                 } else {
@@ -369,17 +361,19 @@ mod tests {
 
     #[test]
     fn config_accepts_spi_mode_0_to_3_and_rejects_out_of_range() {
-        let mut cfg = WorkspaceConfig::default();
-        cfg.logic_capture = Some(LogicCaptureConfig {
-            backend: "sigrok-cli".into(),
-            driver: None,
-            sample_rate_hz: None,
-            channels: None,
-            binary: None,
-            spi_mode: Some(2),
-            duration_ms: None,
-            auto_capture_interval_ms: None,
-        });
+        let mut cfg = WorkspaceConfig {
+            logic_capture: Some(LogicCaptureConfig {
+                backend: "sigrok-cli".into(),
+                driver: None,
+                sample_rate_hz: None,
+                channels: None,
+                binary: None,
+                spi_mode: Some(2),
+                duration_ms: None,
+                auto_capture_interval_ms: None,
+            }),
+            ..Default::default()
+        };
         cfg.validate().unwrap();
         cfg.logic_capture.as_mut().unwrap().spi_mode = Some(4);
         let err = cfg.validate().unwrap_err();

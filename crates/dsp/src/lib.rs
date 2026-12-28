@@ -197,7 +197,7 @@ fn compute_spectrum(samples: &[f32], fs_hz: f64) -> Option<CoreSpectrum> {
     let mean = used.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
     let window = hann_window(n);
     let window_sum: f64 = window.iter().sum();
-    if !(window_sum > 0.0) {
+    if !window_sum.is_finite() || window_sum <= 0.0 {
         return None;
     }
     let mut buffer = vec![Complex32::new(0.0, 0.0); fft_len];
@@ -328,9 +328,9 @@ fn harmonic_metrics(core: &CoreSpectrum, fs_hz: f64, f0: f64) -> Metrics {
         let hi = (kb + PEAK_LOBE_RADIUS).min(half - 1);
         let mut best_bin = kb;
         let mut best_mag = -1.0f64;
-        for b in lo..=hi {
-            if core.mag[b] > best_mag {
-                best_mag = core.mag[b];
+        for (b, &mag) in core.mag.iter().enumerate().take(hi + 1).skip(lo) {
+            if mag > best_mag {
+                best_mag = mag;
                 best_bin = b;
             }
         }
@@ -381,7 +381,7 @@ fn harmonic_metrics(core: &CoreSpectrum, fs_hz: f64, f0: f64) -> Metrics {
             p_harm += mark_lobe(kb, &mut used);
         }
     }
-    if !(p_sig > 0.0) {
+    if !p_sig.is_finite() || p_sig <= 0.0 {
         return Metrics {
             harmonics,
             thd_db: None,

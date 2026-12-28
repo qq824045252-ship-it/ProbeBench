@@ -219,7 +219,7 @@ pub fn align_sync_with_rtt(
     for p0 in 0..max_skip {
         let first_pulse = &pulses[p0];
         for start_a in 0..anchors.len() {
-            if (anchors[start_a].seq % 4 == 0) != first_pulse.is_wide {
+            if anchors[start_a].seq.is_multiple_of(4) != first_pulse.is_wide {
                 continue;
             }
             let mut pairs: Vec<(f64, f64)> = Vec::new();
@@ -245,7 +245,7 @@ pub fn align_sync_with_rtt(
                 if a_cursor < anchors.len() {
                     let cand = anchors[a_cursor];
                     let diff = ((cand.mcu_us as f64) - target_us).abs();
-                    if diff <= tol_us && ((cand.seq % 4 == 0) == p.is_wide) {
+                    if diff <= tol_us && (cand.seq.is_multiple_of(4) == p.is_wide) {
                         pairs.push((p.rise_sample as f64, cand.mcu_us as f64));
                         a_cursor += 1;
                     }

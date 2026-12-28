@@ -292,7 +292,7 @@ fn cmd_spectrum(args: &[String]) -> CliResult {
         (kind, Some(cutoff_hz)) => Some(FilterSpec {
             kind: kind.unwrap_or_else(|| "lowpass".to_string()),
             cutoff_hz,
-            q: filter_q.unwrap_or(0.707_106_781_186_547_6),
+            q: filter_q.unwrap_or(std::f64::consts::FRAC_1_SQRT_2),
         }),
         (Some(_), None) => {
             return Err(usage_error("--filter-kind requires --filter-cutoff-hz"))

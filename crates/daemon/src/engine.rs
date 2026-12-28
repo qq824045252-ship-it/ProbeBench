@@ -1903,6 +1903,142 @@ impl WorkspaceRuntime {
         })
     }
 
+    /// Read-only full workbench snapshot for the thin GPUI cockpit (`ui_snapshot`).
+    /// Never mutates hardware state or queries DuckDB; reads config, `StateSnapshot`,
+    /// `meta.sqlite` metadata, and active `RamRing` channel keys.
+    pub fn ui_snapshot(&self) -> Value {
+        let cfg = self.config.lock().unwrap().clone();
+        let state = self.state.snapshot();
+        let summary = self.observe(None, 5.0);
+        let workspace_toml = std::fs::read_to_string(&self.workspace_path).unwrap_or_default();
+        let digital_map = self.store.meta().list_digital_signal_map().unwrap_or_default();
+        let annotations = self.store.meta().list_annotations().unwrap_or_default();
+        let action_rows = self.store.meta().list_action_log().unwrap_or_default();
+        let recent_actions: Vec<_> = action_rows.into_iter().rev().take(50).collect();
+        let protocol_frames = self
+            .store
+            .meta()
+            .list_protocol_frames(Some(64))
+            .unwrap_or_default();
+        let sync_status: Vec<Value> = self
+            .sync_status
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dev, s)| json!({"device_id": dev, "sync": s}))
+            .collect();
+        let channels: Vec<String> = self
+            .ring
+            .lock()
+            .unwrap()
+            .all_series_keys()
+            .into_iter()
+            .map(|(ep, ch)| format!("{ep}:{ch}"))
+            .collect();
+        json!({
+            "now_ns": self.clock.now_ns(),
+            "state": state,
+            "config": cfg,
+            "workspace_toml": workspace_toml,
+            "observe": summary,
+            "channels": channels,
+            "digital_signal_map": digital_map,
+            "annotations": annotations,
+            "action_log": recent_actions,
+            "protocol_frames": protocol_frames,
+            "sync_status": sync_status,
+        })
+    }
+
+    /// Read-only real-time viewport slice from `RamRing` (`ui_viewport`).
+    /// Downsamples each analog series to at most `max_points` using MinMax bucket
+    /// pairs so high-rate streams preserve peaks without saturating IPC.
+    pub fn ui_viewport(&self, window_sec: f64, max_points: usize) -> Value {
+        let now_ns = self.clock.now_ns();
+        let window_ns = (window_sec.clamp(0.05, 300.0) * 1e9) as i64;
+        let max_pts = max_points.clamp(64, 2000);
+        let state_rev = self.state.state_rev();
+
+        let (waveforms, digital, logs) = {
+            let ring = self.ring.lock().unwrap();
+            let mut wf_map = serde_json::Map::new();
+            for (ep, ch) in ring.all_series_keys() {
+                let raw = ring.recent_samples(&ep, &ch, window_ns, now_ns);
+                let pts: Vec<Value> = if raw.len() <= max_pts {
+                    raw.into_iter()
+                        .map(|p| json!({"ts_ns": p.ts_ns, "value": p.value}))
+                        .collect()
+                } else {
+                    let buckets = (max_pts / 2).max(1);
+                    let stride = (raw.len() as f64 / buckets as f64).max(1.0);
+                    let mut out = Vec::with_capacity(buckets * 2);
+                    for b in 0..buckets {
+                        let lo = (b as f64 * stride) as usize;
+                        let hi = (((b + 1) as f64 * stride) as usize).min(raw.len());
+                        if lo >= hi {
+                            continue;
+                        }
+                        let slice = &raw[lo..hi];
+                        let mut min_p = &slice[0];
+                        let mut max_p = &slice[0];
+                        for p in slice.iter().skip(1) {
+                            if p.value < min_p.value {
+                                min_p = p;
+                            }
+                            if p.value > max_p.value {
+                                max_p = p;
+                            }
+                        }
+                        if min_p.ts_ns <= max_p.ts_ns {
+                            out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
+                            if max_p.ts_ns != min_p.ts_ns {
+                                out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
+                            }
+                        } else {
+                            out.push(json!({"ts_ns": max_p.ts_ns, "value": max_p.value}));
+                            out.push(json!({"ts_ns": min_p.ts_ns, "value": min_p.value}));
+                        }
+                    }
+                    out
+                };
+                wf_map.insert(format!("{ep}:{ch}"), Value::Array(pts));
+            }
+
+            let dig_all = ring.recent_digital(window_ns, now_ns);
+            let dig_skip = dig_all.len().saturating_sub(2048);
+            let digital: Vec<Value> = dig_all
+                .into_iter()
+                .skip(dig_skip)
+                .map(|d| json!({"ts_ns": d.ts_ns, "mask": d.mask as u32}))
+                .collect();
+
+            let log_all = ring.recent_logs(window_ns, now_ns);
+            let log_skip = log_all.len().saturating_sub(200);
+            let logs: Vec<Value> = log_all
+                .into_iter()
+                .skip(log_skip)
+                .map(|l| json!({"ts_ns": l.ts_ns, "endpoint_id": l.endpoint_id, "text": l.text}))
+                .collect();
+
+            (Value::Object(wf_map), digital, logs)
+        };
+
+        let protocol_frames = self
+            .store
+            .meta()
+            .list_protocol_frames(Some(64))
+            .unwrap_or_default();
+
+        json!({
+            "state_rev": state_rev,
+            "now_ns": now_ns,
+            "waveforms": waveforms,
+            "digital": digital,
+            "logs": logs,
+            "protocol_frames": protocol_frames,
+        })
+    }
+
     pub fn register_probe_backend(&self, device_id: &str, backend: Arc<dyn ProbeBackend>) {
         self.probe_backends
             .lock()

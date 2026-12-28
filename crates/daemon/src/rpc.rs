@@ -74,6 +74,16 @@ pub struct SqlParams {
     pub workspace: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UiViewportParams {
+    #[serde(default)]
+    pub window_sec: Option<f64>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlParams {
     pub action: String,

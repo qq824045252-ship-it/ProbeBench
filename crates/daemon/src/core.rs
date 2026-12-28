@@ -7,6 +7,7 @@ use crate::doctor::run_doctor;
 use crate::engine::{scan_devices_json, WorkspaceRuntime};
 use crate::rpc::{
     ActParams, ControlParams, ObserveParams, RpcEnvelope, RpcResponse, SpectrumParams, SqlParams,
+    UiViewportParams,
 };
 use core_model::{BenchError, ErrorCode};
 use serde_json::{json, Value};
@@ -223,10 +224,25 @@ impl DaemonCore {
                 let rt = self.get_or_open_runtime(&ws)?;
                 Ok(rt.live_context())
             }
+            "ui_snapshot" => {
+                let ws = self.resolve_workspace(env.workspace.as_deref())?;
+                let rt = self.get_or_open_runtime(&ws)?;
+                Ok(rt.ui_snapshot())
+            }
+            "ui_viewport" => {
+                let p: UiViewportParams = serde_json::from_value(env.params.clone()).unwrap_or_default();
+                let ws_arg = env.workspace.clone().or(p.workspace.clone());
+                let ws = self.resolve_workspace(ws_arg.as_deref())?;
+                let rt = self.get_or_open_runtime(&ws)?;
+                Ok(rt.ui_viewport(
+                    p.window_sec.unwrap_or(5.0),
+                    p.max_points.unwrap_or(480),
+                ))
+            }
             other => Err(BenchError::new(
                 ErrorCode::ProbeBusy,
                 format!("unknown IPC method `{other}`"),
-                "Use ping, doctor, observe, act, control, sql, spectrum, or live_context.",
+                "Use ping, doctor, observe, act, control, sql, spectrum, live_context, ui_snapshot, or ui_viewport.",
             )),
         }
     }

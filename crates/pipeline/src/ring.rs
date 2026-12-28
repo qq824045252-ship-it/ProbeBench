@@ -193,6 +193,12 @@ impl RamRing {
         ids
     }
 
+    pub fn all_series_keys(&self) -> Vec<(String, String)> {
+        let mut keys: Vec<(String, String)> = self.series.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
     pub fn recent_logs(&self, window_ns: i64, now_ns: i64) -> Vec<LogEntry> {
         let cutoff = now_ns.saturating_sub(window_ns);
         self.logs

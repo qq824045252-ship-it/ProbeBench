@@ -1,6 +1,7 @@
 use crate::ipc_client::IpcClient;
 use crate::model::{
-    compute_local_spectrum, default_discovered_interfaces, demo_snapshot, demo_sql_query,
+    SpectrumReport,
+    compute_local_spectrum, default_discovered_interfaces, demo_snapshot,
     format_device_toml, generate_spi_logic, generate_waveforms, parse_doctor_value,
     parse_scan_response, parse_spectrum_value, parse_sql_value, parse_vcd_or_csv, ActionLogRow,
     AnnotationItem, BinaryField, DeviceConfig,
@@ -211,7 +212,7 @@ impl ProbeBenchApp {
         let rec = RecordingUiState::default();
         let first_seg = rec.segments.first().map(|s| s.id.clone()).unwrap_or_default();
         let init_sql = "SELECT * FROM v_diag_summary".to_string();
-        let init_sql_res = Some(demo_sql_query(&init_sql));
+        let init_sql_res: Option<SqlResult> = None;
 
         let mut app = Self {
             focus_handle,
@@ -498,6 +499,13 @@ impl ProbeBenchApp {
     }
 
     fn apply_ui_snapshot(&mut self, val: &serde_json::Value) {
+        // The daemon is the source of truth for what is live: with no active channels,
+        // never keep showing the seeded demo PSD/harmonics as if they were measured.
+        if let Some(chans) = val.get("channels").and_then(|v| v.as_array()) {
+            if chans.is_empty() {
+                self.snapshot.spectrum = SpectrumReport::empty();
+            }
+        }
         if let Some(now) = val.get("now_ns").and_then(|v| v.as_i64()) {
             self.last_now_ns = now;
         }
@@ -1177,7 +1185,10 @@ impl ProbeBenchApp {
         self.sql_query = sql_text.clone();
         self.sql_error = None;
         if !self.daemon_online {
-            self.sql_result = Some(demo_sql_query(&sql_text));
+            self.sql_result = None;
+            self.sql_error = Some(
+                "embd offline — SQL runs in the daemon's DuckDB; no local query engine".into(),
+            );
             cx.notify();
             return;
         }

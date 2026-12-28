@@ -210,6 +210,18 @@ pub fn render_psd_plot(
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     on_hover: impl Fn(&MouseMoveEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Div {
+    if psd.is_empty() {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::fg_dim())
+            .child("no live channel — connect a device, then run [fft]");
+    }
+
     let min_db = -120.0_f64;
     let max_db = 10.0_f64;
     let max_freq = (fs_hz / 2.0).max(1.0);

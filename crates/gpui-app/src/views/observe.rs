@@ -433,7 +433,7 @@ pub fn render_observe(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> i
                 let target_ts = t0 + (frac as f64 * dur as f64).round() as i64;
                 match trace_ts.binary_search(&target_ts) {
                     Ok(i) => i,
-                    Err(i) if i == 0 => 0,
+                    Err(0) => 0,
                     Err(i) if i >= trace_ts.len() => trace_ts.len() - 1,
                     Err(i) => {
                         if (target_ts - trace_ts[i - 1]).abs() <= (trace_ts[i] - target_ts).abs() {

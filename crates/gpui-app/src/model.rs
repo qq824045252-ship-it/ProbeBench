@@ -195,6 +195,33 @@ pub struct SpectrumReport {
     pub filtered: Option<FilterSummary>,
 }
 
+impl SpectrumReport {
+    /// Initial / "no live channel" report: nothing measured, nothing faked.
+    pub fn empty() -> Self {
+        Self {
+            fs_hz: 0.0,
+            resolution_hz: 0.0,
+            sample_count: 0,
+            source: "none".into(),
+            fundamental_hz: None,
+            thd_db: None,
+            thd_percent: None,
+            snr_db: None,
+            sinad_db: None,
+            enob_bits: None,
+            suppressed_due_to_jitter: false,
+            notes: Vec::new(),
+            quality: SpectrumQuality {
+                jitter_p95_us: 0.0,
+                warnings: Vec::new(),
+            },
+            psd: Vec::new(),
+            harmonics: Vec::new(),
+            filtered: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct LogicTransition {
     pub ts_ns: i64,
@@ -595,7 +622,7 @@ pub fn compute_local_spectrum(
     let mut harmonics = Vec::new();
     let f0 = sim.fundamental_hz.min(fs_hz * 0.45);
     let mut f0_db = -3.0;
-    for ord in 1..=(top_n.max(1).min(8) as u32) {
+    for ord in 1..=(top_n.clamp(1, 8) as u32) {
         let fh = f0 * ord as f64;
         if fh >= fs_hz / 2.0 {
             break;
@@ -632,7 +659,7 @@ pub fn compute_local_spectrum(
         fs_hz,
         resolution_hz: df,
         sample_count: n,
-        source: "ring".into(),
+        source: "local-sim".into(),
         fundamental_hz: if suppressed { None } else { Some(f0) },
         thd_db: if suppressed { None } else { Some(thd_db) },
         thd_percent: if suppressed { None } else { Some(thd_pct) },
@@ -1066,47 +1093,6 @@ parser = "vofa_firewater"
         doctor,
         annotations,
         workspace_toml,
-    }
-}
-
-pub fn demo_sql_query(sql: &str) -> SqlResult {
-    let lower = sql.to_lowercase();
-    if lower.contains("v_channel_stats") {
-        SqlResult {
-            columns: vec!["endpoint_id".into(), "channel_id".into(), "samples".into(), "vpp".into(), "rms".into()],
-            rows: vec![
-                vec!["stm32_l431.rtt".into(), "g_adc_raw".into(), "48120".into(), "2.042".into(), "1.438".into()],
-                vec!["stm32_l431.rtt".into(), "g_curr_q".into(), "48120".into(), "0.664".into(), "0.479".into()],
-                vec!["esp32_s31.usb_jtag_cdc".into(), "vbus_v".into(), "4800".into(), "0.104".into(), "3.301".into()],
-            ],
-            row_count: 3,
-            elapsed_ms: 2,
-            truncated: false,
-        }
-    } else if lower.contains("protocol_frames") {
-        SqlResult {
-            columns: vec!["id".into(), "protocol".into(), "summary".into(), "bytes_hex".into()],
-            rows: vec![
-                vec!["1".into(), "spi_m3".into(), "AD7789 RD_DATA cmd".into(), "TX:38 RX:00".into()],
-                vec!["2".into(), "spi_m3".into(), "ADC_MSB=0x7F".into(), "TX:00 RX:7F".into()],
-                vec!["3".into(), "spi_m3".into(), "ADC_MID=0xA4".into(), "TX:00 RX:A4".into()],
-                vec!["4".into(), "spi_m3".into(), "ADC_LSB=0x1C (1.248V)".into(), "TX:00 RX:1C".into()],
-            ],
-            row_count: 4,
-            elapsed_ms: 1,
-            truncated: false,
-        }
-    } else {
-        SqlResult {
-            columns: vec!["device_id".into(), "state".into(), "sync_mode".into(), "residual_us".into(), "anomalies".into()],
-            rows: vec![
-                vec!["stm32_l431".into(), "connected".into(), "sync_hw".into(), "1.8".into(), "1".into()],
-                vec!["esp32_s31".into(), "connected".into(), "asof_fallback".into(), "NULL".into(), "0".into()],
-            ],
-            row_count: 2,
-            elapsed_ms: 1,
-            truncated: false,
-        }
     }
 }
 

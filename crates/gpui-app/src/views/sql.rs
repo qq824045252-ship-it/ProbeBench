@@ -293,7 +293,11 @@ pub fn render_sql(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> impl 
 
     let rows_pane = tui_pane(
         "pane-sql-rows",
-        format!("3 rows · {}", app.sql_active_item),
+        format!(
+            "{} rows · {}",
+            app.sql_result.as_ref().map(|r| r.rows.len()).unwrap_or(0),
+            app.sql_active_item
+        ),
         None,
         app.sql_focused == "rows",
         cx.listener(|this, _, _, cx| {

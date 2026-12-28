@@ -52,7 +52,7 @@ pub struct StftFrame {
 }
 
 fn default_q() -> f64 {
-    0.707_106_781_186_547_6
+    std::f64::consts::FRAC_1_SQRT_2
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -266,7 +266,15 @@ pub fn render_spectrum(app: &ProbeBenchApp, cx: &mut Context<ProbeBenchApp>) -> 
     let sim_pane = tui_pane(
         "pane-spec-sim",
         "3 stimulus",
-        Some(div().child("gate:50us").into_any_element()),
+        Some(
+            div()
+                .child(if channels.is_empty() {
+                    "gate:50us · local-sim"
+                } else {
+                    "gate:50us"
+                })
+                .into_any_element(),
+        ),
         app.spec_focused == "sim",
         cx.listener(|this, _, _, cx| {
             this.spec_focused = "sim";

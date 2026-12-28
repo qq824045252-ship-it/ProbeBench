@@ -14,6 +14,13 @@ use gpui::{
 use ipc_client::IpcClient;
 use std::path::PathBuf;
 
+/// Diagnostics go to stderr only when `EMB_UI_DEBUG` is set (a windowed app's stderr is otherwise noise).
+fn debug(msg: impl FnOnce() -> String) {
+    if std::env::var_os("EMB_UI_DEBUG").is_some() {
+        eprintln!("[emb-ui] {}", msg());
+    }
+}
+
 fn find_workspace_upward() -> Option<String> {
     if let Ok(env_ws) = std::env::var("EMB_WORKSPACE") {
         if !env_ws.trim().is_empty() {
@@ -66,18 +73,21 @@ fn parse_cli() -> IpcClient {
 
 fn main() {
     let ipc = parse_cli();
-    eprintln!(
-        "[emb-ui] platform init (WAYLAND_DISPLAY={:?}, DISPLAY={:?})",
-        std::env::var("WAYLAND_DISPLAY").ok(),
-        std::env::var("DISPLAY").ok()
-    );
+    debug(|| {
+        format!(
+            "platform init (WAYLAND_DISPLAY={:?}, DISPLAY={:?})",
+            std::env::var("WAYLAND_DISPLAY").ok(),
+            std::env::var("DISPLAY").ok()
+        )
+    });
     let app = Application::with_platform(gpui_platform::current_platform(false));
-    eprintln!("[emb-ui] event loop starting");
+    debug(|| "event loop starting".to_string());
     app.run(move |cx: &mut App| {
-        eprintln!("[emb-ui] on_finish_launching");
+        debug(|| "on_finish_launching".to_string());
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(1100.0), px(700.0))),
             app_id: Some("probe-bench".to_string()),
             titlebar: Some(TitlebarOptions {
                 title: Some("ProbeBench — Live Cockpit".into()),
@@ -91,10 +101,10 @@ fn main() {
         let task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| ProbeBenchApp::new(window, ipc_for_win, cx))
         });
-        eprintln!("[emb-ui] open_window requested");
+        debug(|| "open_window requested".to_string());
         cx.spawn(async move |_cx| {
             if let Err(err) = task.await {
-                eprintln!("[emb-ui] open_window failed: {err:#}");
+                debug(|| format!("open_window failed: {err:#}"));
             }
         })
         .detach();
